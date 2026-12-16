@@ -96,6 +96,7 @@ signing.keyPassword=your_key_password
 - **[libxposed/api](https://github.com/libxposed/api)** & **[libxposed/service](https://github.com/libxposed/service)** — 现代 Xposed 模块 API 101 / 102 与热重载框架接口
 - **[compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix)** — Jetpack Compose Miuix 组件库与 Monet Spec 2025 动态取色
 - **[tiann/KernelSU](https://github.com/tiann/KernelSU)** & **[LSPosed/LSPosed](https://github.com/LSPosed/LSPosed)** — 主题取色体系与界面设计灵感
+- 哦天哪 **[Gemini Neon](https://gemini.google.com)** 大人
 
 ---
 
