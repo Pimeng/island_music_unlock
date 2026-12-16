@@ -66,6 +66,7 @@ import io.github.pimeng.island.musicunlock.data.AppFilter
 import io.github.pimeng.island.musicunlock.data.ColorModeOption
 import io.github.pimeng.island.musicunlock.data.MainUiState
 import io.github.pimeng.island.musicunlock.data.MainViewModel
+import io.github.pimeng.island.musicunlock.data.ModuleRunState
 import io.github.pimeng.island.musicunlock.data.PaletteStyleOption
 import io.github.pimeng.island.musicunlock.data.UiStyle
 import io.github.pimeng.island.musicunlock.hook.HookConstants
@@ -261,7 +262,7 @@ private fun MiuixOverviewTab(
     onJumpToApps: () -> Unit
 ) {
     val host = state.hostStatus
-    val isLive = host.connected && host.hooksInstalled > 0
+    val runState = host.effectiveState
 
     LazyColumn(
         modifier = Modifier
@@ -278,50 +279,91 @@ private fun MiuixOverviewTab(
         // 1. KernelSU-signature Tonal Status Hero Card with Watermark Icon & Tilt Press
         item {
             val dynamic = isDynamicColor
-            val cardBg = when {
-                isLive && dynamic -> colorScheme.secondaryContainerVariant
-                isLive && isDark -> Color(0xFF1A3825)
-                isLive -> Color(0xFFDFFAE4)
-                host.frameworkConnected && dynamic -> colorScheme.primaryContainer
-                host.frameworkConnected && isDark -> Color(0xFF1B2B40)
-                host.frameworkConnected -> Color(0xFFE1EEFF)
-                dynamic -> colorScheme.errorContainer
-                isDark -> Color(0xFF3A1D20)
-                else -> Color(0xFFFFE4E6)
+            val cardBg = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> when {
+                    dynamic -> colorScheme.secondaryContainerVariant
+                    isDark -> Color(0xFF1A3825)
+                    else -> Color(0xFFDFFAE4)
+                }
+                ModuleRunState.WAITING_HOST -> when {
+                    dynamic -> colorScheme.primaryContainer
+                    isDark -> Color(0xFF1B2B40)
+                    else -> Color(0xFFE1EEFF)
+                }
+                ModuleRunState.SCOPE_NOT_GRANTED -> when {
+                    dynamic -> colorScheme.tertiaryContainer
+                    isDark -> Color(0xFF3D2E14)
+                    else -> Color(0xFFFFF2D6)
+                }
+                ModuleRunState.NOT_ACTIVATED -> when {
+                    dynamic -> colorScheme.errorContainer
+                    isDark -> Color(0xFF3A1D20)
+                    else -> Color(0xFFFFE4E6)
+                }
             }
-            val cardFg = when {
-                isLive && dynamic -> colorScheme.onSecondaryContainerVariant
-                isLive -> colorScheme.onSurfaceContainer
-                host.frameworkConnected && dynamic -> colorScheme.onPrimaryContainer
-                host.frameworkConnected -> colorScheme.onSurfaceContainer
-                dynamic -> colorScheme.onErrorContainer
-                else -> colorScheme.onSurfaceContainer
+            val cardFg = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                    if (dynamic) colorScheme.onSecondaryContainerVariant else colorScheme.onSurfaceContainer
+                ModuleRunState.WAITING_HOST ->
+                    if (dynamic) colorScheme.onPrimaryContainer else colorScheme.onSurfaceContainer
+                ModuleRunState.SCOPE_NOT_GRANTED ->
+                    if (dynamic) colorScheme.onTertiaryContainer else colorScheme.onSurfaceContainer
+                ModuleRunState.NOT_ACTIVATED ->
+                    if (dynamic) colorScheme.onErrorContainer else colorScheme.onSurfaceContainer
             }
-            val watermarkTint = when {
-                isLive && dynamic -> colorScheme.primary.copy(alpha = 0.72f)
-                isLive -> Color(0xFF36D167)
-                host.frameworkConnected && dynamic -> colorScheme.primary.copy(alpha = 0.65f)
-                host.frameworkConnected -> Color(0xFF3482FF)
-                dynamic -> colorScheme.error.copy(alpha = 0.7f)
-                else -> Color(0xFFE55353)
+            val watermarkTint = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                    if (dynamic) colorScheme.primary.copy(alpha = 0.72f) else Color(0xFF36D167)
+                ModuleRunState.WAITING_HOST ->
+                    if (dynamic) colorScheme.primary.copy(alpha = 0.65f) else Color(0xFF3482FF)
+                ModuleRunState.SCOPE_NOT_GRANTED ->
+                    if (dynamic) colorScheme.primary.copy(alpha = 0.65f) else Color(0xFFE69924)
+                ModuleRunState.NOT_ACTIVATED ->
+                    if (dynamic) colorScheme.error.copy(alpha = 0.7f) else Color(0xFFE55353)
             }
-            val badgeBg = when {
-                dynamic -> colorScheme.tertiaryContainer
-                isLive && isDark -> Color(0xFF315D3E)
-                isLive -> Color(0xFFB8E8C5)
-                host.frameworkConnected && isDark -> Color(0xFF284366)
-                host.frameworkConnected -> Color(0xFFC2DCFF)
-                isDark -> Color(0xFF5A2A30)
-                else -> Color(0xFFFFC5CA)
+            val badgeBg = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> when {
+                    dynamic -> colorScheme.tertiaryContainer
+                    isDark -> Color(0xFF315D3E)
+                    else -> Color(0xFFB8E8C5)
+                }
+                ModuleRunState.WAITING_HOST -> when {
+                    dynamic -> colorScheme.tertiaryContainer
+                    isDark -> Color(0xFF284366)
+                    else -> Color(0xFFC2DCFF)
+                }
+                ModuleRunState.SCOPE_NOT_GRANTED -> when {
+                    dynamic -> colorScheme.primary.copy(alpha = 0.16f)
+                    isDark -> Color(0xFF5C451C)
+                    else -> Color(0xFFFDE0A4)
+                }
+                ModuleRunState.NOT_ACTIVATED -> when {
+                    dynamic -> colorScheme.error.copy(alpha = 0.18f)
+                    isDark -> Color(0xFF5A2A30)
+                    else -> Color(0xFFFFC5CA)
+                }
             }
-            val badgeFg = when {
-                dynamic -> colorScheme.onTertiaryContainer
-                isLive && isDark -> Color(0xFFB8E8C5)
-                isLive -> Color(0xFF164A29)
-                host.frameworkConnected && isDark -> Color(0xFFC2DCFF)
-                host.frameworkConnected -> Color(0xFF103A70)
-                isDark -> Color(0xFFFFC5CA)
-                else -> Color(0xFF7D1A22)
+            val badgeFg = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> when {
+                    dynamic -> colorScheme.onTertiaryContainer
+                    isDark -> Color(0xFFB8E8C5)
+                    else -> Color(0xFF164A29)
+                }
+                ModuleRunState.WAITING_HOST -> when {
+                    dynamic -> colorScheme.onTertiaryContainer
+                    isDark -> Color(0xFFC2DCFF)
+                    else -> Color(0xFF103A70)
+                }
+                ModuleRunState.SCOPE_NOT_GRANTED -> when {
+                    dynamic -> colorScheme.onTertiaryContainer
+                    isDark -> Color(0xFFFDE0A4)
+                    else -> Color(0xFF6B4706)
+                }
+                ModuleRunState.NOT_ACTIVATED -> when {
+                    dynamic -> colorScheme.onErrorContainer
+                    isDark -> Color(0xFFFFC5CA)
+                    else -> Color(0xFF7D1A22)
+                }
             }
 
             Card(
@@ -333,9 +375,9 @@ private fun MiuixOverviewTab(
                     contentColor = cardFg
                 ),
                 onClick = {
-                    when {
-                        host.frameworkConnected && !host.inScope -> viewModel.requestHostScope()
-                        host.hasStaleTarget -> viewModel.triggerCodeHotReload()
+                    when (runState) {
+                        ModuleRunState.SCOPE_NOT_GRANTED -> viewModel.requestHostScope()
+                        ModuleRunState.STALE_CODE -> viewModel.triggerCodeHotReload()
                         else -> viewModel.pingHost()
                     }
                 },
@@ -351,10 +393,10 @@ private fun MiuixOverviewTab(
                         contentAlignment = Alignment.BottomEnd
                     ) {
                         Icon(
-                            imageVector = if (isLive || host.frameworkConnected) {
-                                Icons.Rounded.CheckCircleOutline
-                            } else {
-                                Icons.Rounded.ErrorOutline
+                            imageVector = when (runState) {
+                                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> Icons.Rounded.CheckCircleOutline
+                                ModuleRunState.WAITING_HOST -> Icons.Rounded.Sync
+                                ModuleRunState.SCOPE_NOT_GRANTED, ModuleRunState.NOT_ACTIVATED -> Icons.Rounded.ErrorOutline
                             },
                             contentDescription = null,
                             tint = watermarkTint,
@@ -370,12 +412,12 @@ private fun MiuixOverviewTab(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = when {
-                                    isLive && host.hasStaleTarget -> "可热重载新版"
-                                    isLive -> "运行中"
-                                    host.frameworkConnected && !host.inScope -> "未授予作用域"
-                                    host.frameworkConnected -> "待唤醒宿主"
-                                    else -> "未激活"
+                                text = when (runState) {
+                                    ModuleRunState.STALE_CODE -> "可热重载新版"
+                                    ModuleRunState.RUNNING -> "运行中"
+                                    ModuleRunState.SCOPE_NOT_GRANTED -> "未勾选作用域"
+                                    ModuleRunState.WAITING_HOST -> "待唤醒宿主"
+                                    ModuleRunState.NOT_ACTIVATED -> "未激活"
                                 },
                                 color = cardFg,
                                 fontSize = 22.sp,
@@ -383,10 +425,12 @@ private fun MiuixOverviewTab(
                             )
                             Spacer(Modifier.width(8.dp))
                             StatusTag(
-                                label = when {
-                                    isLive -> "Hook ${host.hooksInstalled}/${host.hooksTotal}"
-                                    host.frameworkApiVersion > 0 -> "API ${host.frameworkApiVersion}"
-                                    else -> "LSPosed"
+                                label = when (runState) {
+                                    ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                                        "Hook ${host.hooksInstalled}/${host.hooksTotal}"
+                                    ModuleRunState.SCOPE_NOT_GRANTED -> "缺少作用域"
+                                    ModuleRunState.WAITING_HOST -> "API ${host.frameworkApiVersion}"
+                                    ModuleRunState.NOT_ACTIVATED -> "LSPosed"
                                 },
                                 backgroundColor = badgeBg,
                                 contentColor = badgeFg
@@ -394,12 +438,18 @@ private fun MiuixOverviewTab(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = when {
-                                isLive -> "原子随身听 v${host.hostVersionName} · PID ${host.hostPid}"
-                                host.frameworkConnected && !host.inScope -> "点击此卡片一键为原子随身听申请作用域"
-                                host.frameworkConnected -> "切一下音乐或点开原子随身听即可自动唤醒"
-                                host.hostInstalled -> "请在 LSPosed / Vector 启用模块后唤醒宿主"
-                                else -> "未检测到 com.vivo.musicwidgetmix"
+                            text = when (runState) {
+                                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                                    "原子随身听 v${host.hostVersionName} · PID ${host.hostPid}"
+                                ModuleRunState.SCOPE_NOT_GRANTED ->
+                                    "点击此卡片一键为原子随身听申请作用域"
+                                ModuleRunState.WAITING_HOST ->
+                                    "切一下音乐或点开原子随身听即可自动唤醒"
+                                ModuleRunState.NOT_ACTIVATED -> if (host.hostInstalled) {
+                                    "请在 LSPosed / Vector 启用模块并勾选原子随身听"
+                                } else {
+                                    "未检测到 com.vivo.musicwidgetmix"
+                                }
                             },
                             color = cardFg.copy(alpha = 0.82f),
                             fontSize = 14.sp,
@@ -416,11 +466,10 @@ private fun MiuixOverviewTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = when {
-                                host.hasStaleTarget -> "点击热重载新版模块代码"
-                                host.frameworkApiVersion > 0 ->
-                                    "${host.frameworkName.ifBlank { "libxposed" }} · API ${host.frameworkApiVersion}"
-                                else -> "libxposed API 102 · 热重载"
+                            text = when (runState) {
+                                ModuleRunState.STALE_CODE -> "点击热重载新版模块代码"
+                                ModuleRunState.NOT_ACTIVATED -> "libxposed API 101 / 102 · 未连接框架"
+                                else -> "${host.frameworkName.ifBlank { "libxposed" }} · API ${host.frameworkApiVersion}"
                             },
                             color = cardFg.copy(alpha = 0.9f),
                             fontSize = 13.5.sp,

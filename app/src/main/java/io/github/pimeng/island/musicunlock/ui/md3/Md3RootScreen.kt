@@ -87,6 +87,7 @@ import io.github.pimeng.island.musicunlock.data.AppFilter
 import io.github.pimeng.island.musicunlock.data.ColorModeOption
 import io.github.pimeng.island.musicunlock.data.MainUiState
 import io.github.pimeng.island.musicunlock.data.MainViewModel
+import io.github.pimeng.island.musicunlock.data.ModuleRunState
 import io.github.pimeng.island.musicunlock.data.UiStyle
 import io.github.pimeng.island.musicunlock.hook.HookConstants
 import io.github.pimeng.island.musicunlock.ui.AppIconBox
@@ -235,7 +236,7 @@ private fun Md3OverviewTab(
     onJumpToApps: () -> Unit
 ) {
     val host = state.hostStatus
-    val isLive = host.connected && host.hooksInstalled > 0
+    val runState = host.effectiveState
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -247,12 +248,12 @@ private fun Md3OverviewTab(
         ),
         verticalArrangement = Arrangement.spacedBy(13.dp)
     ) {
-        // 1. KernelSU / LSPosed MD3 Hero Status Card (secondaryContainer / tertiaryContainer / errorContainer)
+        // 1. KernelSU / LSPosed MD3 Hero Status Card
         item {
-            val containerColor = when {
-                isLive -> MaterialTheme.colorScheme.secondaryContainer
-                host.frameworkConnected -> MaterialTheme.colorScheme.tertiaryContainer
-                else -> MaterialTheme.colorScheme.errorContainer
+            val containerColor = when (runState) {
+                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> MaterialTheme.colorScheme.secondaryContainer
+                ModuleRunState.WAITING_HOST -> MaterialTheme.colorScheme.tertiaryContainer
+                ModuleRunState.SCOPE_NOT_GRANTED, ModuleRunState.NOT_ACTIVATED -> MaterialTheme.colorScheme.errorContainer
             }
             val contentColor = MaterialTheme.colorScheme.contentColorFor(containerColor)
 
@@ -262,9 +263,9 @@ private fun Md3OverviewTab(
                 contentColor = contentColor,
                 shape = RoundedCornerShape(24.dp),
                 onClick = {
-                    when {
-                        host.frameworkConnected && !host.inScope -> viewModel.requestHostScope()
-                        host.hasStaleTarget -> viewModel.triggerCodeHotReload()
+                    when (runState) {
+                        ModuleRunState.SCOPE_NOT_GRANTED -> viewModel.requestHostScope()
+                        ModuleRunState.STALE_CODE -> viewModel.triggerCodeHotReload()
                         else -> viewModel.pingHost()
                     }
                 }
@@ -272,10 +273,10 @@ private fun Md3OverviewTab(
                 Column(modifier = Modifier.padding(20.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (isLive || host.frameworkConnected) {
-                                Icons.Rounded.CheckCircle
-                            } else {
-                                Icons.Rounded.Warning
+                            imageVector = when (runState) {
+                                ModuleRunState.RUNNING, ModuleRunState.STALE_CODE -> Icons.Rounded.CheckCircle
+                                ModuleRunState.WAITING_HOST -> Icons.Rounded.Sync
+                                ModuleRunState.SCOPE_NOT_GRANTED, ModuleRunState.NOT_ACTIVATED -> Icons.Rounded.Warning
                             },
                             contentDescription = null,
                             tint = contentColor,
@@ -285,12 +286,12 @@ private fun Md3OverviewTab(
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = when {
-                                        isLive && host.hasStaleTarget -> "可热重载新版"
-                                        isLive -> "运行中"
-                                        host.frameworkConnected && !host.inScope -> "未授予作用域"
-                                        host.frameworkConnected -> "待唤醒宿主"
-                                        else -> "未激活"
+                                    text = when (runState) {
+                                        ModuleRunState.STALE_CODE -> "可热重载新版"
+                                        ModuleRunState.RUNNING -> "运行中"
+                                        ModuleRunState.SCOPE_NOT_GRANTED -> "未勾选作用域"
+                                        ModuleRunState.WAITING_HOST -> "待唤醒宿主"
+                                        ModuleRunState.NOT_ACTIVATED -> "未激活"
                                     },
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.SemiBold,
@@ -298,23 +299,39 @@ private fun Md3OverviewTab(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 StatusTag(
-                                    label = when {
-                                        isLive -> "Hook ${host.hooksInstalled}/${host.hooksTotal}"
-                                        host.frameworkApiVersion > 0 -> "API ${host.frameworkApiVersion}"
-                                        else -> "LSPosed"
+                                    label = when (runState) {
+                                        ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                                            "Hook ${host.hooksInstalled}/${host.hooksTotal}"
+                                        ModuleRunState.SCOPE_NOT_GRANTED -> "缺少作用域"
+                                        ModuleRunState.WAITING_HOST -> "API ${host.frameworkApiVersion}"
+                                        ModuleRunState.NOT_ACTIVATED -> "LSPosed"
                                     },
-                                    backgroundColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                    backgroundColor = if (runState == ModuleRunState.NOT_ACTIVATED || runState == ModuleRunState.SCOPE_NOT_GRANTED) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    contentColor = if (runState == ModuleRunState.NOT_ACTIVATED || runState == ModuleRunState.SCOPE_NOT_GRANTED) {
+                                        MaterialTheme.colorScheme.onError
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    }
                                 )
                             }
                             Spacer(Modifier.height(3.dp))
                             Text(
-                                text = when {
-                                    isLive -> "原子随身听 v${host.hostVersionName} (PID ${host.hostPid}) · ${host.frameworkName.ifBlank { "libxposed" }}"
-                                    host.frameworkConnected && !host.inScope -> "点击此卡片为原子随身听申请作用域"
-                                    host.frameworkConnected -> "切一下音乐或点开原子随身听即可自动唤醒宿主"
-                                    host.hostInstalled -> "请在 LSPosed / Vector 启用模块后唤醒宿主"
-                                    else -> "未检测到 com.vivo.musicwidgetmix"
+                                text = when (runState) {
+                                    ModuleRunState.RUNNING, ModuleRunState.STALE_CODE ->
+                                        "原子随身听 v${host.hostVersionName} (PID ${host.hostPid}) · ${host.frameworkName.ifBlank { "libxposed" }}"
+                                    ModuleRunState.SCOPE_NOT_GRANTED ->
+                                        "点击此卡片为原子随身听申请作用域"
+                                    ModuleRunState.WAITING_HOST ->
+                                        "切一下音乐或点开原子随身听即可自动唤醒宿主"
+                                    ModuleRunState.NOT_ACTIVATED -> if (host.hostInstalled) {
+                                        "请在 LSPosed / Vector 启用模块并勾选原子随身听"
+                                    } else {
+                                        "未检测到 com.vivo.musicwidgetmix"
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = contentColor.copy(alpha = 0.82f)
@@ -327,14 +344,14 @@ private fun Md3OverviewTab(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        when {
-                            host.frameworkConnected && !host.inScope -> {
+                        when (runState) {
+                            ModuleRunState.SCOPE_NOT_GRANTED -> {
                                 Button(
                                     onClick = { viewModel.requestHostScope() },
                                     modifier = Modifier.weight(1f)
                                 ) { Text("一键申请作用域") }
                             }
-                            host.hasStaleTarget -> {
+                            ModuleRunState.STALE_CODE -> {
                                 Button(
                                     onClick = { viewModel.triggerCodeHotReload() },
                                     modifier = Modifier.weight(1f)

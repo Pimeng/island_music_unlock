@@ -81,12 +81,22 @@ data class AppEntry(
     val icon: ImageBitmap? = null
 )
 
+enum class ModuleRunState {
+    NOT_ACTIVATED,
+    SCOPE_NOT_GRANTED,
+    WAITING_HOST,
+    STALE_CODE,
+    RUNNING
+}
+
 data class HostStatus(
     val connected: Boolean = false,
     val frameworkConnected: Boolean = false,
     val frameworkName: String = "",
     val frameworkApiVersion: Int = 0,
-    val inScope: Boolean = true,
+    val inScope: Boolean = false,
+    val runningTargetsVerified: Boolean = false,
+    val runningTargetPresent: Boolean = false,
     val hasStaleTarget: Boolean = false,
     val targetStateLabel: String = "",
     val hostInstalled: Boolean = false,
@@ -99,7 +109,17 @@ data class HostStatus(
     val activePkgs: List<String> = emptyList(),
     val reloadCount: Int = 0,
     val lastReloadTime: Long = 0L
-)
+) {
+    val effectiveState: ModuleRunState
+        get() = when {
+            !frameworkConnected -> ModuleRunState.NOT_ACTIVATED
+            !inScope -> ModuleRunState.SCOPE_NOT_GRANTED
+            connected && hooksInstalled > 0 && (!runningTargetsVerified || runningTargetPresent) -> {
+                if (hasStaleTarget) ModuleRunState.STALE_CODE else ModuleRunState.RUNNING
+            }
+            else -> ModuleRunState.WAITING_HOST
+        }
+}
 
 data class MainUiState(
     val theme: ThemeSettings = ThemeSettings(),

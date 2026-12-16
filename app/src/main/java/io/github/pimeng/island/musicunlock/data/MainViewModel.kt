@@ -2,6 +2,7 @@ package io.github.pimeng.island.musicunlock.data
 
 import android.app.Application
 import android.content.Intent
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.libxposed.service.HookedTarget
@@ -10,6 +11,7 @@ import io.github.libxposed.service.XposedService
 import io.github.pimeng.island.musicunlock.IslandApp
 import io.github.pimeng.island.musicunlock.hook.HookConstants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +26,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    @Volatile
+    private var lastAckElapsedMs: Long = 0L
+    private var pingTimeoutJob: Job? = null
 
     init {
         val theme = repo.loadThemeSettings()
@@ -76,8 +82,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cur.copy(
                     hostStatus = cur.hostStatus.copy(
                         frameworkConnected = false,
+                        inScope = false,
+                        runningTargetPresent = false,
                         hasStaleTarget = false,
-                        targetStateLabel = ""
+                        targetStateLabel = "",
+                        connected = false,
+                        hooksInstalled = 0,
+                        hostPid = 0
                     )
                 )
             }
@@ -85,21 +96,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val apiVer = runCatching { service.apiVersion }.getOrDefault(0)
+            val apiVer = runCatching { service.apiVersion }.getOrNull()
+            if (apiVer == null || apiVer <= 0) {
+                // Framework binder is dead or module has been deactivated
+                _uiState.update { cur ->
+                    cur.copy(
+                        hostStatus = cur.hostStatus.copy(
+                            frameworkConnected = false,
+                            inScope = false,
+                            runningTargetPresent = false,
+                            hasStaleTarget = false,
+                            targetStateLabel = "",
+                            connected = false,
+                            hooksInstalled = 0,
+                            hostPid = 0
+                        )
+                    )
+                }
+                return@launch
+            }
+
             val fwName = runCatching { "${service.frameworkName} ${service.frameworkVersion}" }.getOrDefault("")
-            val inScope = runCatching { service.scope.contains(HookConstants.HOST_PKG) }.getOrDefault(true)
+            val inScope = runCatching { service.scope.contains(HookConstants.HOST_PKG) }.getOrDefault(false)
 
             var hasStale = false
             var stateLabel = ""
             var targetPid = 0
-            if (apiVer >= XposedService.API_102) {
+            var targetsVerified = false
+            var targetPresent = false
+            if (apiVer >= XposedService.API_102 && inScope) {
                 runCatching {
                     val targets = service.runningTargets
+                    targetsVerified = true
                     val hostTarget = targets.firstOrNull {
                         it.processName == HookConstants.HOST_PKG ||
                             it.processName.startsWith("${HookConstants.HOST_PKG}:")
                     }
                     if (hostTarget != null) {
+                        targetPresent = true
                         targetPid = hostTarget.pid
                         hasStale = hostTarget.state == HookedTarget.State.STALE ||
                             hostTarget.state == HookedTarget.State.FAILED
@@ -114,15 +148,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             _uiState.update { cur ->
+                val hostStillLive = inScope &&
+                    (!targetsVerified || targetPresent) &&
+                    cur.hostStatus.connected &&
+                    (targetPid == 0 || cur.hostStatus.hostPid == 0 || cur.hostStatus.hostPid == targetPid)
                 cur.copy(
                     hostStatus = cur.hostStatus.copy(
                         frameworkConnected = true,
                         frameworkName = fwName,
                         frameworkApiVersion = apiVer,
                         inScope = inScope,
+                        runningTargetsVerified = targetsVerified,
+                        runningTargetPresent = targetPresent,
                         hasStaleTarget = hasStale,
                         targetStateLabel = stateLabel,
-                        hostPid = if (cur.hostStatus.hostPid > 0) cur.hostStatus.hostPid else targetPid
+                        connected = hostStillLive,
+                        hooksInstalled = if (hostStillLive) cur.hostStatus.hooksInstalled else 0,
+                        hostPid = if (hostStillLive) {
+                            cur.hostStatus.hostPid.takeIf { it > 0 } ?: targetPid
+                        } else {
+                            targetPid
+                        }
                     )
                 )
             }
@@ -139,7 +185,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pingHost() {
         refreshServiceInfo()
+        val pingSentAt = SystemClock.elapsedRealtime()
         repo.sendPingBroadcast()
+
+        pingTimeoutJob?.cancel()
+        pingTimeoutJob = viewModelScope.launch {
+            delay(1200)
+            if (lastAckElapsedMs < pingSentAt) {
+                _uiState.update { cur ->
+                    if (!cur.hostStatus.connected) cur
+                    else cur.copy(
+                        hostStatus = cur.hostStatus.copy(
+                            connected = false,
+                            hooksInstalled = 0,
+                            hostPid = 0
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun triggerManualHotReload() {
@@ -220,6 +284,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onHostStatusAck(intent: Intent) {
+        lastAckElapsedMs = SystemClock.elapsedRealtime()
+        pingTimeoutJob?.cancel()
+
         val versionName = intent.getStringExtra(HookConstants.EXTRA_HOST_VERSION_NAME) ?: ""
         val versionCode = intent.getLongExtra(HookConstants.EXTRA_HOST_VERSION_CODE, 0L)
         val pid = intent.getIntExtra(HookConstants.EXTRA_HOST_PID, 0)
@@ -252,6 +319,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+        // Re-verify framework service & scope whenever a host ACK arrives
+        refreshServiceInfo()
         if (reloadCount > prevReloadCount && reloadCount > 0) {
             showBanner("热重载已生效 (第 $reloadCount 次，免重启)")
         }
