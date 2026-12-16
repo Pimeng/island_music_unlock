@@ -1,0 +1,31 @@
+# Signing keys & certificates (NEVER commit private keys)
+signing/
+*.pk8
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+
+# Local environment & SDK paths
+local.properties
+
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE & OS files
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+.DS_Store
+Thumbs.db

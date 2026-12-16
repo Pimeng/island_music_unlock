@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">原子岛音乐解限</string>
+    <string name="xposed_description">解锁 OriginOS 5 原子随身听 / 原子岛音乐播放器白名单，支持 Miuix 与 MD3 双风格及配置热重载</string>
+</resources>
