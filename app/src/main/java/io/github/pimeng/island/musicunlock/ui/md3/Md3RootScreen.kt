@@ -876,7 +876,7 @@ private fun Md3SettingsTab(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Md3SegmentedSwitchItem(
                     index = 0,
-                    count = 3,
+                    count = 4,
                     icon = Icons.Rounded.Security,
                     title = "拦截云控移除黑名单",
                     summary = "Hook MusicListUtils.g()，防止 NanoMusicPlayer_remove_app_lists_2.0.xml 屏蔽播放器",
@@ -885,7 +885,7 @@ private fun Md3SettingsTab(
                 )
                 Md3SegmentedSwitchItem(
                     index = 1,
-                    count = 3,
+                    count = 4,
                     icon = Icons.Rounded.Sync,
                     title = "同步写入系统设置白名单",
                     summary = "借宿主特权同步 musicwidget_list_pkg_type_key 与锁屏/常驻白名单",
@@ -894,12 +894,21 @@ private fun Md3SettingsTab(
                 )
                 Md3SegmentedSwitchItem(
                     index = 2,
-                    count = 3,
+                    count = 4,
                     icon = Icons.Rounded.Tune,
                     title = "全局放行所有播放器",
                     summary = "除原厂 music_black_list 外自动允许所有媒体播放器上岛",
                     checked = state.allowAllPlayers,
                     onCheckedChange = viewModel::setAllowAllPlayers
+                )
+                Md3SegmentedSwitchItem(
+                    index = 3,
+                    count = 4,
+                    icon = Icons.Rounded.MusicNote,
+                    title = "媒体会话增强适配 (MeiloX 等)",
+                    summary = "桥接实时歌词、红心收藏、歌曲列表与循环模式，并修复进度条实时同步",
+                    checked = state.enhanceMediaSession,
+                    onCheckedChange = viewModel::setEnhanceMediaSession
                 )
             }
         }

@@ -62,8 +62,12 @@ android {
         applicationId = "io.github.pimeng.island.musicunlock"
         minSdk = 29
         targetSdk = 35
-        versionCode = 121
-        versionName = "1.2.1"
+        versionCode = 132
+        versionName = "1.3.0"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     signingConfigs {

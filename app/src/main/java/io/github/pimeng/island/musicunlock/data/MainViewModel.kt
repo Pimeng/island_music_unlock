@@ -43,6 +43,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             bypassRemoveBlacklist = hookPrefs.bypassRemoveBlacklist,
             syncSystemSettings = hookPrefs.syncSystemSettings,
             allowAllPlayers = hookPrefs.allowAllPlayers,
+            enhanceMediaSession = hookPrefs.enhanceMediaSession,
             hostStatus = HostStatus(
                 hostInstalled = hostInstalled,
                 hostVersionName = hostVerName,
@@ -65,7 +66,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         selectedPkgs = mergedPrefs.selectedPkgs,
                         bypassRemoveBlacklist = mergedPrefs.bypassRemoveBlacklist,
                         syncSystemSettings = mergedPrefs.syncSystemSettings,
-                        allowAllPlayers = mergedPrefs.allowAllPlayers
+                        allowAllPlayers = mergedPrefs.allowAllPlayers,
+                        enhanceMediaSession = mergedPrefs.enhanceMediaSession
                     )
                 }
                 refreshServiceInfo(service)
@@ -342,6 +344,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateHookConfig { it.copy(allowAllPlayers = value) }
     }
 
+    fun setEnhanceMediaSession(value: Boolean) {
+        updateHookConfig { it.copy(enhanceMediaSession = value) }
+    }
+
     fun togglePackage(pkg: String) {
         updateHookConfig { cur ->
             val next = LinkedHashSet(cur.selectedPkgs)
@@ -462,6 +468,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedPkgs = selectedPkgs,
             bypassRemoveBlacklist = bypassRemoveBlacklist,
             syncSystemSettings = syncSystemSettings,
-            allowAllPlayers = allowAllPlayers
+            allowAllPlayers = allowAllPlayers,
+            enhanceMediaSession = enhanceMediaSession
         )
 }

@@ -16,6 +16,11 @@
 - **零重启配置热重载**：通过 `libxposed` 官方 `RemotePreferences`（`OnSharedPreferenceChangeListener`）与显式广播双通道同步，勾选/取消勾选播放器、切换放行策略均**实时生效**，无需重启手机，也无需强停宿主进程。
 - **API 102 原生代码热重载**：完整实现 `onHotReloading` / `onHotReloaded` 与按 `HookHandle.id` 原子替换 Hook，在支持 API 102 的框架（如 Vector 2.2+）上覆盖更新模块 APK 即可热替换代码。
 - **单 APK 完整解限**：不仅 Hook 原子岛白名单（`WhitelistManager`、`AppUtils`、`MainApplication`），还一并拦截云控移除黑名单（`MusicListUtils.g()`）并借宿主特权自动同步系统白名单键值（`musicwidget_list_pkg_type_key`、`resident_music_app_white_list`、`lock_music_app_white_list`），**无需额外交配 KSU / Magisk 模块**。
+- **MeiloX / 第三方 MediaSession 深度适配（v1.3.0）**：在无需额外作用域的前提下，通过 `MediaSessionFeatureBridge` 自动桥接 [MeiloX](https://github.com/MeiloX/MeiloX)（`com.neoruaa.meilox`）及标准 MediaSession 播放器的高级能力到原子随身听卡片与原子岛：
+  - **实时歌词与进度同步**：解析 MeiloX `MediaMetadata` 中的 `lyricInfo` JSON（兼容原始 LRC 字段），自动将 3 位毫秒标签 `[mm:ss.SSS]` 规范化为原子随身听可识别的 `[mm:ss.SS]`，并通过 `PlaybackState` 实时插值修复通用会话进度条停滞问题。
+  - **歌曲收藏（红心）**：自动识别 MeiloX 通知栏红心 `CustomAction` 与 `MediaMetadata` 心形 `Rating`，双向同步红心状态并支持在原子随身听卡片直接点击收藏 / 取消收藏。
+  - **播放列表与切歌**：桥接 `MediaController.getQueue()` 到原子随身听「播放列表」面板，高亮当前播放曲目并支持直接点击切歌（`skipToQueueItem` / `playFromMediaId`）。
+  - **循环模式同步**：识别 MeiloX 顺序 / 单曲 / 随机循环动作，支持在卡片内双向同步与切换循环模式。
 - **两种放行模式**：
   - **自选白名单模式**：自动扫描本机已安装应用并优先筛选音频/媒体类 App（标注原厂内置支持），支持搜索与手动输入包名。
   - **全局放行模式**：一键放行所有非系统黑名单（`music_black_list`）的媒体播放器。
@@ -52,7 +57,7 @@
 1. 安装打包好的 Release APK。
 2. 在 Vector / LSPosed 管理器中启用 **「原子岛音乐解限」**，确认作用域包含 **`com.vivo.musicwidgetmix`**（或在 App 首页点击「一键申请作用域」）。
 3. **仅首次启用时**：强行停止一次原子随身听，随后播放一次音乐或点开原子随身听卡片唤醒宿主进程。
-4. 打开本模块，首页显示 **「运行中 · Hook 12/12」** 后，前往「应用」页勾选你常用的第三方播放器（如 MeiloX、椒盐音乐、YouTube Music、Spotify 等），播放器暂停再播放或切歌即可直接上岛。
+4. 打开本模块，首页显示 **「运行中 · Hook 19/19」** 后，前往「应用」页勾选你常用的第三方播放器（如 MeiloX、椒盐音乐、YouTube Music、Spotify 等），播放器暂停再播放或切歌即可直接上岛（MeiloX 需开启系统通知栏 / 歌词同步相关选项）。
 
 ---
 

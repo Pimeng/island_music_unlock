@@ -15,7 +15,8 @@ class PrefsRepository(private val context: Context) {
         val selectedPkgs: Set<String>,
         val bypassRemoveBlacklist: Boolean,
         val syncSystemSettings: Boolean,
-        val allowAllPlayers: Boolean
+        val allowAllPlayers: Boolean,
+        val enhanceMediaSession: Boolean = true
     )
 
     private val localHookPrefs: SharedPreferences =
@@ -93,7 +94,8 @@ class PrefsRepository(private val context: Context) {
         val bypass = prefs.getBoolean(HookConstants.KEY_BYPASS_REMOVE_BLACKLIST, true)
         val syncSettings = prefs.getBoolean(HookConstants.KEY_SYNC_SYSTEM_SETTINGS, true)
         val allowAll = prefs.getBoolean(HookConstants.KEY_ALLOW_ALL_PLAYERS, false)
-        return HookPrefsData(enabled, pkgs, bypass, syncSettings, allowAll)
+        val enhanceMedia = prefs.getBoolean(HookConstants.KEY_ENHANCE_MEDIA_SESSION, true)
+        return HookPrefsData(enabled, pkgs, bypass, syncSettings, allowAll, enhanceMedia)
     }
 
     private fun writeToPrefs(prefs: SharedPreferences, data: HookPrefsData) {
@@ -104,6 +106,7 @@ class PrefsRepository(private val context: Context) {
             .putBoolean(HookConstants.KEY_BYPASS_REMOVE_BLACKLIST, data.bypassRemoveBlacklist)
             .putBoolean(HookConstants.KEY_SYNC_SYSTEM_SETTINGS, data.syncSystemSettings)
             .putBoolean(HookConstants.KEY_ALLOW_ALL_PLAYERS, data.allowAllPlayers)
+            .putBoolean(HookConstants.KEY_ENHANCE_MEDIA_SESSION, data.enhanceMediaSession)
             .apply()
     }
 
@@ -123,6 +126,7 @@ class PrefsRepository(private val context: Context) {
             putExtra(HookConstants.KEY_BYPASS_REMOVE_BLACKLIST, data.bypassRemoveBlacklist)
             putExtra(HookConstants.KEY_SYNC_SYSTEM_SETTINGS, data.syncSystemSettings)
             putExtra(HookConstants.KEY_ALLOW_ALL_PLAYERS, data.allowAllPlayers)
+            putExtra(HookConstants.KEY_ENHANCE_MEDIA_SESSION, data.enhanceMediaSession)
             putExtra(HookConstants.EXTRA_REQUEST_ACK, true)
         }
         context.sendBroadcast(intent)

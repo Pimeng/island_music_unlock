@@ -1,15 +1,19 @@
 package io.github.pimeng.island.musicunlock.hook
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.Application
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.media.session.MediaController
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.Process
 import android.provider.Settings
 import android.util.Log
@@ -31,7 +35,8 @@ class HookEntry : XposedModule() {
         val extraPkgs: Set<String> = emptySet(),
         val bypassRemoveBlacklist: Boolean = true,
         val syncSystemSettings: Boolean = true,
-        val allowAllPlayers: Boolean = false
+        val allowAllPlayers: Boolean = false,
+        val enhanceMediaSession: Boolean = true
     )
 
     companion object {
@@ -75,6 +80,14 @@ class HookEntry : XposedModule() {
 
     @Volatile
     private var appUtilsIsBlackListMethod: Method? = null
+
+    @Volatile
+    private var musicListUtilsClass: Class<*>? = null
+
+    private val mediaBridge = MediaSessionFeatureBridge(
+        logInfo = { msg -> logInfo(msg) },
+        logWarn = { msg, tr -> logWarn(msg, tr) }
+    )
 
     private val hooksInstalled = AtomicInteger(0)
     private val hooksTotal = AtomicInteger(0)
@@ -121,46 +134,7 @@ class HookEntry : XposedModule() {
         hooksTotal.set(0)
         failedHooks.clear()
 
-        // 1. t3.v (WhitelistManager): c (island), d (general), b (cooperate)
-        for (methodName in arrayOf("c", "d", "b")) {
-            val id = "t3.v.$methodName"
-            installMethodHook(id, whitelistMgrClass, methodName) { createHookerForId(id) }
-        }
-
-        // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): P, Q, M, S, d
-        for (methodName in arrayOf("P", "Q", "M", "S", "d")) {
-            val id = "AppUtils.$methodName"
-            installMethodHook(
-                id,
-                appUtilsClass,
-                methodName,
-                Context::class.java,
-                String::class.java
-            ) { createHookerForId(id) }
-        }
-
-        // 3. AppUtils.A(Context) (lock-screen whitelist getter)
-        installMethodHook("AppUtils.A", appUtilsClass, "A", Context::class.java) {
-            createHookerForId("AppUtils.A")
-        }
-
-        // 4. MusicListUtils.g() (NanoMusicPlayer_remove_app_lists_2.0.xml blacklist)
-        val musicListCls = runCatching {
-            Class.forName(CLASS_MUSIC_LIST_UTILS, false, cl)
-        }.getOrNull()
-        installMethodHook("MusicListUtils.g", musicListCls, "g") {
-            createHookerForId("MusicListUtils.g")
-        }
-
-        // 5. MainApplication.q0() (initWhiteList)
-        installMethodHook("MainApplication.q0", mainAppClass, "q0") {
-            createHookerForId("MainApplication.q0")
-        }
-
-        // 6. MainApplication.onCreate()
-        installMethodHook("MainApplication.onCreate", mainAppClass, "onCreate") {
-            createHookerForId("MainApplication.onCreate")
-        }
+        installMissingHooks(emptySet())
 
         logInfo("Hooks installed: ${hooksInstalled.get()}/${hooksTotal.get()} failed=${failedHooks.size}")
     }
@@ -221,6 +195,7 @@ class HookEntry : XposedModule() {
         hooksTotal.set(0)
         failedHooks.clear()
 
+        val replacedIds = HashSet<String>()
         for (handle in param.oldHookHandles) {
             val id = handle.id
             val hooker = id?.let { createHookerForId(it) }
@@ -229,6 +204,7 @@ class HookEntry : XposedModule() {
                 try {
                     handle.replaceHook(hooker)
                     hooksInstalled.incrementAndGet()
+                    replacedIds.add(id)
                 } catch (t: Throwable) {
                     failedHooks.add(id)
                     logWarn("replaceHook($id) failed", t)
@@ -237,6 +213,9 @@ class HookEntry : XposedModule() {
                 handle.unhook()
             }
         }
+
+        // Install any newly introduced hooks that were not present in the previous module version
+        installMissingHooks(replacedIds)
 
         val app = resolveHostApp()
         if (app != null) {
@@ -254,11 +233,79 @@ class HookEntry : XposedModule() {
         whitelistMgrClass = runCatching { Class.forName(CLASS_WHITELIST_MGR, false, cl) }.getOrNull()
         appUtilsClass = runCatching { Class.forName(CLASS_APP_UTILS, false, cl) }.getOrNull()
         mainAppClass = runCatching { Class.forName(CLASS_MAIN_APP, false, cl) }.getOrNull()
+        musicListUtilsClass = runCatching { Class.forName(CLASS_MUSIC_LIST_UTILS, false, cl) }.getOrNull()
         appUtilsIsBlackListMethod = runCatching {
             appUtilsClass?.getDeclaredMethod("O", Context::class.java, String::class.java)?.apply {
                 isAccessible = true
             }
         }.getOrNull()
+        mediaBridge.resolveClasses(cl)
+    }
+
+    private fun installMissingHooks(alreadyInstalledIds: Set<String>) {
+        fun installIfNeeded(
+            id: String,
+            clazz: Class<*>?,
+            methodName: String,
+            vararg paramTypes: Class<*>
+        ) {
+            if (alreadyInstalledIds.contains(id)) return
+            installMethodHook(id, clazz, methodName, *paramTypes) { createHookerForId(id) }
+        }
+
+        // 1. t3.v (WhitelistManager): c (island), d (general), b (cooperate)
+        for (methodName in arrayOf("c", "d", "b")) {
+            installIfNeeded("t3.v.$methodName", whitelistMgrClass, methodName)
+        }
+
+        // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): P, Q, M, S, d, T
+        for (methodName in arrayOf("P", "Q", "M", "S", "d", "T")) {
+            installIfNeeded(
+                "AppUtils.$methodName",
+                appUtilsClass,
+                methodName,
+                Context::class.java,
+                String::class.java
+            )
+        }
+
+        // 3. AppUtils.A(Context) (lock-screen whitelist getter)
+        installIfNeeded("AppUtils.A", appUtilsClass, "A", Context::class.java)
+
+        // 4. MusicListUtils.g() (NanoMusicPlayer_remove_app_lists_2.0.xml blacklist)
+        installIfNeeded("MusicListUtils.g", musicListUtilsClass, "g")
+
+        // 5. MainApplication.q0() (initWhiteList) & onCreate()
+        installIfNeeded("MainApplication.q0", mainAppClass, "q0")
+        installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
+
+        // 6. Obfuscation-proof MediaSession feature bridge (MusicWidgetMixService + AIDL Stub + Android SDK)
+        val svcCls = mediaBridge.serviceClass
+        installIfNeeded("MusicWidgetMixService.onCreate", svcCls, "onCreate")
+        installIfNeeded("MusicWidgetMixService.onDestroy", svcCls, "onDestroy")
+        if (!alreadyInstalledIds.contains("MusicWidgetMixService.Stub.execute")) {
+            installResolvedMethodHook("MusicWidgetMixService.Stub.execute", mediaBridge.stubExecuteMethod) {
+                createHookerForId("MusicWidgetMixService.Stub.execute")
+            }
+        }
+        if (!alreadyInstalledIds.contains("MusicWidgetMixService.refreshWidgetState")) {
+            installResolvedMethodHook("MusicWidgetMixService.refreshWidgetState", mediaBridge.refreshWidgetStateMethod) {
+                createHookerForId("MusicWidgetMixService.refreshWidgetState")
+            }
+        }
+        installIfNeeded(
+            "MediaController.registerCallback",
+            MediaController::class.java,
+            "registerCallback",
+            MediaController.Callback::class.java
+        )
+        installIfNeeded(
+            "MediaController.registerCallbackWithHandler",
+            MediaController::class.java,
+            "registerCallback",
+            MediaController.Callback::class.java,
+            Handler::class.java
+        )
     }
 
     private fun resolveHostApp(): Application? {
@@ -275,6 +322,28 @@ class HookEntry : XposedModule() {
             val at = Class.forName("android.app.ActivityThread")
             at.getDeclaredMethod("currentApplication").invoke(null) as? Application
         }.getOrNull()?.also { appRef = WeakReference(it) }
+    }
+
+    private fun installResolvedMethodHook(
+        id: String,
+        method: Method?,
+        hookerFactory: () -> XposedInterface.Hooker?
+    ) {
+        hooksTotal.incrementAndGet()
+        try {
+            val targetMethod = method ?: throw NoSuchMethodException("Method missing for $id")
+            val hooker = hookerFactory() ?: throw IllegalStateException("No hooker for $id")
+            val builder = hook(targetMethod)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+            if (apiVersion >= XposedInterface.API_102) {
+                builder.setId(id)
+            }
+            builder.intercept(hooker)
+            hooksInstalled.incrementAndGet()
+        } catch (t: Throwable) {
+            failedHooks.add(id)
+            logWarn("Hook $id failed", t)
+        }
     }
 
     private fun installMethodHook(
@@ -368,6 +437,73 @@ class HookEntry : XposedModule() {
             result
         }
 
+        "AppUtils.T" -> XposedInterface.Hooker { chain ->
+            val result = chain.proceed()
+            if (result == java.lang.Boolean.TRUE) {
+                result
+            } else {
+                val ctx = chain.getArg(0) as? Context
+                val pkg = chain.getArg(1) as? String
+                if (ctx != null && !pkg.isNullOrBlank() && config.enabled && isPackageAliveByPkgList(ctx, pkg)) {
+                    java.lang.Boolean.TRUE
+                } else {
+                    result
+                }
+            }
+        }
+
+        "MusicWidgetMixService.onCreate" -> XposedInterface.Hooker { chain ->
+            val result = chain.proceed()
+            (chain.thisObject as? Service)?.let { mediaBridge.onServiceCreate(it) }
+            result
+        }
+
+        "MusicWidgetMixService.onDestroy" -> XposedInterface.Hooker { chain ->
+            (chain.thisObject as? Service)?.let { mediaBridge.onServiceDestroy(it) }
+            chain.proceed()
+        }
+
+        "MusicWidgetMixService.Stub.execute" -> XposedInterface.Hooker { chain ->
+            val stub = chain.thisObject
+            val cmd = chain.getArg(0) as? String
+            val args = chain.getArg(1) as? Bundle
+            if (stub != null) {
+                mediaBridge.handleStubExecute(
+                    stub = stub,
+                    cmd = cmd,
+                    args = args,
+                    shouldEnhance = { pkg -> shouldEnhancePackage(pkg) },
+                    proceed = { chain.proceed() }
+                )
+            } else {
+                chain.proceed()
+            }
+        }
+
+        "MusicWidgetMixService.refreshWidgetState" -> XposedInterface.Hooker { chain ->
+            val svc = chain.thisObject as? Service
+            val event = chain.getArg(0) as? String
+            val bundle = chain.getArg(1) as? Bundle
+            if (svc != null) {
+                mediaBridge.beforeRefreshWidgetState(svc, event, bundle) { pkg ->
+                    shouldEnhancePackage(pkg)
+                }
+            }
+            chain.proceed()
+        }
+
+        "MediaController.registerCallback", "MediaController.registerCallbackWithHandler" -> XposedInterface.Hooker { chain ->
+            val result = chain.proceed()
+            val mc = chain.thisObject as? MediaController
+            val cb = chain.getArg(0)
+            if (mc != null && !mediaBridge.isOwnCallback(cb)) {
+                mediaBridge.onHostRegisterMediaCallback(mc) { pkg ->
+                    shouldEnhancePackage(pkg)
+                }
+            }
+            result
+        }
+
         else -> null
     }
 
@@ -394,6 +530,7 @@ class HookEntry : XposedModule() {
             val bypassBlacklist = prefs.getBoolean(HookConstants.KEY_BYPASS_REMOVE_BLACKLIST, true)
             val syncSettings = prefs.getBoolean(HookConstants.KEY_SYNC_SYSTEM_SETTINGS, true)
             val allowAll = prefs.getBoolean(HookConstants.KEY_ALLOW_ALL_PLAYERS, false)
+            val enhanceMedia = prefs.getBoolean(HookConstants.KEY_ENHANCE_MEDIA_SESSION, true)
 
             updateConfigSnapshot(
                 ConfigSnapshot(
@@ -401,10 +538,11 @@ class HookEntry : XposedModule() {
                     extraPkgs = pkgs,
                     bypassRemoveBlacklist = bypassBlacklist,
                     syncSystemSettings = syncSettings,
-                    allowAllPlayers = allowAll
+                    allowAllPlayers = allowAll,
+                    enhanceMediaSession = enhanceMedia
                 )
             )
-            logInfo("Loaded RemotePreferences: enabled=$enabled pkgs=${pkgs.size} allowAll=$allowAll")
+            logInfo("Loaded RemotePreferences: enabled=$enabled pkgs=${pkgs.size} allowAll=$allowAll enhanceMedia=$enhanceMedia")
         } catch (t: Throwable) {
             logWarn("readRemotePrefs error", t)
         }
@@ -471,6 +609,10 @@ class HookEntry : XposedModule() {
                 HookConstants.KEY_ALLOW_ALL_PLAYERS,
                 config.allowAllPlayers
             )
+            val enhanceMedia = intent.getBooleanExtra(
+                HookConstants.KEY_ENHANCE_MEDIA_SESSION,
+                config.enhanceMediaSession
+            )
 
             updateConfigSnapshot(
                 ConfigSnapshot(
@@ -478,7 +620,8 @@ class HookEntry : XposedModule() {
                     extraPkgs = newPkgs,
                     bypassRemoveBlacklist = bypassBlacklist,
                     syncSystemSettings = syncSettings,
-                    allowAllPlayers = allowAll
+                    allowAllPlayers = allowAll,
+                    enhanceMediaSession = enhanceMedia
                 )
             )
 
@@ -486,7 +629,7 @@ class HookEntry : XposedModule() {
 
             val count = reloadCount.incrementAndGet()
             lastReloadTime.set(System.currentTimeMillis())
-            logInfo("Hot-reload #$count applied via broadcast: enabled=$enabled pkgs=$newPkgs allowAll=$allowAll")
+            logInfo("Hot-reload #$count applied via broadcast: enabled=$enabled pkgs=$newPkgs allowAll=$allowAll enhanceMedia=$enhanceMedia")
 
             if (intent.getBooleanExtra(HookConstants.EXTRA_REQUEST_ACK, true)) {
                 sendStatusAck(app)
@@ -686,6 +829,27 @@ class HookEntry : XposedModule() {
             return false
         }
         return true
+    }
+
+    private fun shouldEnhancePackage(rawPkg: String?): Boolean {
+        val cfg = config
+        if (!cfg.enabled || !cfg.enhanceMediaSession) return false
+        val pkg = normalizePkg(rawPkg) ?: return false
+        return isPackageAllowed(resolveHostApp(), pkg) ||
+            pkg == HookConstants.MEILOX_PKG ||
+            pkg.startsWith("${HookConstants.MEILOX_PKG}.")
+    }
+
+    private fun isPackageAliveByPkgList(context: Context, pkg: String): Boolean {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            val procs = am.runningAppProcesses ?: return false
+            procs.any { info ->
+                info.processName == pkg || (info.pkgList?.contains(pkg) == true)
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun isInNativeBlackList(context: Context, pkg: String): Boolean {

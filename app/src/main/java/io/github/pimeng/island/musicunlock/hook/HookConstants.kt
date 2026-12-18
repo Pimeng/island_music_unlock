@@ -16,6 +16,9 @@ object HookConstants {
     const val KEY_BYPASS_REMOVE_BLACKLIST = "bypass_remove_blacklist"
     const val KEY_SYNC_SYSTEM_SETTINGS = "sync_system_settings"
     const val KEY_ALLOW_ALL_PLAYERS = "allow_all_players"
+    const val KEY_ENHANCE_MEDIA_SESSION = "enhance_media_session"
+
+    const val MEILOX_PKG = "com.neoruaa.meilox"
 
     // UI-only preferences
     const val KEY_UI_STYLE = "ui_style" // "miuix" | "md3"
@@ -35,6 +38,7 @@ object HookConstants {
 
     // Recommended candidate players (only pre-selected if actually installed on the device)
     val DEFAULT_CANDIDATE_PKGS: Set<String> = linkedSetOf(
+        MEILOX_PKG,
         "com.salt.music",
         "com.google.android.apps.youtube.music",
         "com.music.ltds"

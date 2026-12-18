@@ -992,6 +992,13 @@ private fun MiuixSettingsTab(
                     checked = state.allowAllPlayers,
                     onCheckedChange = viewModel::setAllowAllPlayers
                 )
+                MiuixSettingSwitch(
+                    icon = Icons.Rounded.MusicNote,
+                    title = "媒体会话增强适配 (MeiloX 等)",
+                    summary = "桥接实时歌词、红心收藏、歌曲列表与循环模式，并修复进度条实时同步",
+                    checked = state.enhanceMediaSession,
+                    onCheckedChange = viewModel::setEnhanceMediaSession
+                )
             }
         }
 

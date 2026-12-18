@@ -128,6 +128,7 @@ data class MainUiState(
     val bypassRemoveBlacklist: Boolean = true,
     val syncSystemSettings: Boolean = true,
     val allowAllPlayers: Boolean = false,
+    val enhanceMediaSession: Boolean = true,
     val hostStatus: HostStatus = HostStatus(),
     val installedApps: List<AppEntry> = emptyList(),
     val isLoadingApps: Boolean = true,
