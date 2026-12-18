@@ -39,11 +39,17 @@ class HookEntry : XposedModule() {
         val enhanceMediaSession: Boolean = true
     )
 
+    private enum class HostProfile {
+        V5,  // VivoMusicWidgetMix 5.2.0.3 ~ 5.2.0.6 (OriginOS 5)
+        V17  // VivoMusicWidgetMix 17.0.10.2+ (OriginOS 6 / Android 16)
+    }
+
     companion object {
         private const val CLASS_MAIN_APP = "com.vivo.musicwidgetmix.MainApplication"
         private const val CLASS_APP_UTILS = "com.vivo.musicwidgetmix.utils.d"
         private const val CLASS_MUSIC_LIST_UTILS = "com.vivo.musicwidgetmix.utils.MusicListUtils"
-        private const val CLASS_WHITELIST_MGR = "t3.v"
+        private const val CLASS_WHITELIST_MGR_V5 = "t3.v"
+        private const val CLASS_WHITELIST_MGR_V17 = "x7.v0"
 
         private const val STATE_RELOAD_COUNT = "reload_count"
         private const val STATE_LAST_RELOAD_TIME = "last_reload_time"
@@ -56,6 +62,9 @@ class HookEntry : XposedModule() {
             HookConstants.MODULE_PKG
         )
     }
+
+    @Volatile
+    private var hostProfile: HostProfile = HostProfile.V5
 
     @Volatile
     private var config: ConfigSnapshot = ConfigSnapshot()
@@ -230,15 +239,20 @@ class HookEntry : XposedModule() {
     }
 
     private fun resolveHostClasses(cl: ClassLoader) {
-        whitelistMgrClass = runCatching { Class.forName(CLASS_WHITELIST_MGR, false, cl) }.getOrNull()
+        val v17Mgr = runCatching { Class.forName(CLASS_WHITELIST_MGR_V17, false, cl) }.getOrNull()
+        val v5Mgr = runCatching { Class.forName(CLASS_WHITELIST_MGR_V5, false, cl) }.getOrNull()
+        hostProfile = if (v17Mgr != null) HostProfile.V17 else HostProfile.V5
+        whitelistMgrClass = v17Mgr ?: v5Mgr
         appUtilsClass = runCatching { Class.forName(CLASS_APP_UTILS, false, cl) }.getOrNull()
         mainAppClass = runCatching { Class.forName(CLASS_MAIN_APP, false, cl) }.getOrNull()
         musicListUtilsClass = runCatching { Class.forName(CLASS_MUSIC_LIST_UTILS, false, cl) }.getOrNull()
+        val blackListMethodName = if (hostProfile == HostProfile.V17) "b0" else "O"
         appUtilsIsBlackListMethod = runCatching {
-            appUtilsClass?.getDeclaredMethod("O", Context::class.java, String::class.java)?.apply {
+            appUtilsClass?.getDeclaredMethod(blackListMethodName, Context::class.java, String::class.java)?.apply {
                 isAccessible = true
             }
         }.getOrNull()
+        logInfo("Resolved host profile=$hostProfile whitelistMgr=${whitelistMgrClass?.name}")
         mediaBridge.resolveClasses(cl)
     }
 
@@ -253,31 +267,59 @@ class HookEntry : XposedModule() {
             installMethodHook(id, clazz, methodName, *paramTypes) { createHookerForId(id) }
         }
 
-        // 1. t3.v (WhitelistManager): c (island), d (general), b (cooperate)
-        for (methodName in arrayOf("c", "d", "b")) {
-            installIfNeeded("t3.v.$methodName", whitelistMgrClass, methodName)
+        if (hostProfile == HostProfile.V17) {
+            // OriginOS 6 / VivoMusicWidgetMix 17.0.10.2+
+            // 1. x7.v0 (WhitelistManager): d (island), e (general), b (cooperate)
+            for (methodName in arrayOf("d", "e", "b")) {
+                installIfNeeded("x7.v0.$methodName", whitelistMgrClass, methodName)
+            }
+
+            // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): d0 (isInWhiteList), e0 (resident), Z (cooperate), e (checkAppVersion), j0 (isPackageActive)
+            for (methodName in arrayOf("d0", "e0", "Z", "e", "j0")) {
+                installIfNeeded(
+                    "AppUtils.$methodName",
+                    appUtilsClass,
+                    methodName,
+                    Context::class.java,
+                    String::class.java
+                )
+            }
+
+            // 3. MusicListUtils: i() (cloud+local blacklist), s() (cloud+local whitelist)
+            installIfNeeded("MusicListUtils.i", musicListUtilsClass, "i")
+            installIfNeeded("MusicListUtils.s", musicListUtilsClass, "s")
+
+            // 4. MainApplication: z0() (initWhiteList) & onCreate()
+            installIfNeeded("MainApplication.z0", mainAppClass, "z0")
+            installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
+        } else {
+            // OriginOS 5 / VivoMusicWidgetMix 5.2.0.3 ~ 5.2.0.6
+            // 1. t3.v (WhitelistManager): c (island), d (general), b (cooperate)
+            for (methodName in arrayOf("c", "d", "b")) {
+                installIfNeeded("t3.v.$methodName", whitelistMgrClass, methodName)
+            }
+
+            // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): P, Q, M, S, d, T
+            for (methodName in arrayOf("P", "Q", "M", "S", "d", "T")) {
+                installIfNeeded(
+                    "AppUtils.$methodName",
+                    appUtilsClass,
+                    methodName,
+                    Context::class.java,
+                    String::class.java
+                )
+            }
+
+            // 3. AppUtils.A(Context) (lock-screen whitelist getter)
+            installIfNeeded("AppUtils.A", appUtilsClass, "A", Context::class.java)
+
+            // 4. MusicListUtils.g() (NanoMusicPlayer_remove_app_lists_2.0.xml blacklist)
+            installIfNeeded("MusicListUtils.g", musicListUtilsClass, "g")
+
+            // 5. MainApplication.q0() (initWhiteList) & onCreate()
+            installIfNeeded("MainApplication.q0", mainAppClass, "q0")
+            installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
         }
-
-        // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): P, Q, M, S, d, T
-        for (methodName in arrayOf("P", "Q", "M", "S", "d", "T")) {
-            installIfNeeded(
-                "AppUtils.$methodName",
-                appUtilsClass,
-                methodName,
-                Context::class.java,
-                String::class.java
-            )
-        }
-
-        // 3. AppUtils.A(Context) (lock-screen whitelist getter)
-        installIfNeeded("AppUtils.A", appUtilsClass, "A", Context::class.java)
-
-        // 4. MusicListUtils.g() (NanoMusicPlayer_remove_app_lists_2.0.xml blacklist)
-        installIfNeeded("MusicListUtils.g", musicListUtilsClass, "g")
-
-        // 5. MainApplication.q0() (initWhiteList) & onCreate()
-        installIfNeeded("MainApplication.q0", mainAppClass, "q0")
-        installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
 
         // 6. Obfuscation-proof MediaSession feature bridge (MusicWidgetMixService + AIDL Stub + Android SDK)
         val svcCls = mediaBridge.serviceClass
@@ -311,7 +353,8 @@ class HookEntry : XposedModule() {
     private fun resolveHostApp(): Application? {
         appRef?.get()?.let { return it }
         val fromMainApp = runCatching {
-            val m = mainAppClass?.getDeclaredMethod("W")?.apply { isAccessible = true }
+            val getterName = if (hostProfile == HostProfile.V17) "g0" else "W"
+            val m = mainAppClass?.getDeclaredMethod(getterName)?.apply { isAccessible = true }
             m?.invoke(null) as? Application
         }.getOrNull()
         if (fromMainApp != null) {
@@ -372,7 +415,7 @@ class HookEntry : XposedModule() {
     }
 
     private fun createHookerForId(id: String): XposedInterface.Hooker? = when (id) {
-        "t3.v.c", "t3.v.d" -> XposedInterface.Hooker { chain ->
+        "t3.v.c", "t3.v.d", "x7.v0.d", "x7.v0.e", "MusicListUtils.s" -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMutableList(result)
             val cfg = config
@@ -384,13 +427,14 @@ class HookEntry : XposedModule() {
             }
         }
 
-        "t3.v.b", "AppUtils.A" -> XposedInterface.Hooker { chain ->
+        "t3.v.b", "x7.v0.b", "AppUtils.A" -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMutableList(result)
             result
         }
 
-        "AppUtils.P", "AppUtils.Q", "AppUtils.M", "AppUtils.S", "AppUtils.d" -> XposedInterface.Hooker { chain ->
+        "AppUtils.P", "AppUtils.Q", "AppUtils.M", "AppUtils.S", "AppUtils.d",
+        "AppUtils.d0", "AppUtils.e0", "AppUtils.Z", "AppUtils.e" -> XposedInterface.Hooker { chain ->
             val ctx = chain.getArg(0) as? Context
             val pkg = chain.getArg(1) as? String
             if (isPackageAllowed(ctx, pkg)) {
@@ -400,22 +444,27 @@ class HookEntry : XposedModule() {
             }
         }
 
-        "MusicListUtils.g" -> XposedInterface.Hooker { chain ->
+        "MusicListUtils.g", "MusicListUtils.i" -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             val cfg = config
-            if (cfg.enabled && cfg.bypassRemoveBlacklist && result is MutableList<*>) {
+            if (cfg.enabled && cfg.bypassRemoveBlacklist && result is List<*>) {
+                val filtered = ArrayList<Any?>()
                 synchronized(result) {
-                    if (cfg.allowAllPlayers) {
-                        result.clear()
-                    } else if (cfg.extraPkgs.isNotEmpty()) {
-                        result.removeAll(cfg.extraPkgs)
+                    if (!cfg.allowAllPlayers) {
+                        for (item in result) {
+                            if (item !is String || !cfg.extraPkgs.contains(item)) {
+                                filtered.add(item)
+                            }
+                        }
                     }
                 }
+                filtered
+            } else {
+                result
             }
-            result
         }
 
-        "MainApplication.q0" -> XposedInterface.Hooker { chain ->
+        "MainApplication.q0", "MainApplication.z0" -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMainAppStaticLists()
             val app = (chain.thisObject as? Application) ?: resolveHostApp()
@@ -437,7 +486,7 @@ class HookEntry : XposedModule() {
             result
         }
 
-        "AppUtils.T" -> XposedInterface.Hooker { chain ->
+        "AppUtils.T", "AppUtils.j0" -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             if (result == java.lang.Boolean.TRUE) {
                 result
@@ -640,14 +689,16 @@ class HookEntry : XposedModule() {
     }
 
     private fun applyLiveSyncToHost(app: Application) {
-        // 1. Sync t3.v singleton lists (b, c, d)
+        // 1. Sync WhitelistManager singleton lists (V5: t3.v.{b,c,d}; V17: x7.v0.{b,d,e})
         try {
             val cls = whitelistMgrClass
             if (cls != null) {
-                val getInstance = cls.getDeclaredMethod("a").apply { isAccessible = true }
+                val getterName = if (hostProfile == HostProfile.V17) "c" else "a"
+                val listMethods = if (hostProfile == HostProfile.V17) arrayOf("b", "d", "e") else arrayOf("b", "c", "d")
+                val getInstance = cls.getDeclaredMethod(getterName).apply { isAccessible = true }
                 val instance = getInstance.invoke(null)
                 if (instance != null) {
-                    for (m in arrayOf("b", "c", "d")) {
+                    for (m in listMethods) {
                         val list = runCatching {
                             cls.getDeclaredMethod(m).apply { isAccessible = true }.invoke(instance)
                         }.getOrNull()
@@ -656,10 +707,10 @@ class HookEntry : XposedModule() {
                 }
             }
         } catch (t: Throwable) {
-            logWarn("sync t3.v failed", t)
+            logWarn("sync WhitelistManager failed", t)
         }
 
-        // 2. Sync MainApplication static lists (g0, h0, j0)
+        // 2. Sync MainApplication static lists (V5: g0/h0/j0; V17: F0/G0/I0)
         syncMainAppStaticLists()
 
         // 3. Sync Settings.System & Settings.Secure if enabled
@@ -670,7 +721,8 @@ class HookEntry : XposedModule() {
 
     private fun syncMainAppStaticLists() {
         val cls = mainAppClass ?: return
-        for (fieldName in arrayOf("g0", "h0", "j0")) {
+        val fieldNames = if (hostProfile == HostProfile.V17) arrayOf("F0", "G0", "I0") else arrayOf("g0", "h0", "j0")
+        for (fieldName in fieldNames) {
             try {
                 val field = cls.getDeclaredField(fieldName).apply { isAccessible = true }
                 syncMutableList(field.get(null))

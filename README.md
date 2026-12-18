@@ -1,13 +1,13 @@
 # IslandMusicUnlock（原子岛音乐解限）
 
 <p align="left">
-  <img alt="Platform" src="https://img.shields.io/badge/Platform-OriginOS%205-blue?style=flat-square" />
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-OriginOS%205%20%2F%206-blue?style=flat-square" />
   <img alt="Xposed API" src="https://img.shields.io/badge/libxposed-API%20101%20%2F%20102-brightgreen?style=flat-square" />
   <img alt="UI" src="https://img.shields.io/badge/UI-Miuix%20%2B%20Material%203-blueviolet?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-orange?style=flat-square" />
 </p>
 
-一款基于现代 **`libxposed` API 101 / 102** 与 **Jetpack Compose** 构建的 LSPosed / Vector 模块，用于解除 OriginOS 5 原子随身听 / 原子岛（`com.vivo.musicwidgetmix`）对第三方音乐播放器的白名单限制，支持**配置实时热重载**与 **API 102 模块代码热重载**。
+一款基于现代 **`libxposed` API 101 / 102** 与 **Jetpack Compose** 构建的 LSPosed / Vector 模块，用于解除 OriginOS 5 / OriginOS 6 原子随身听 / 原子岛（`com.vivo.musicwidgetmix`）对第三方音乐播放器的白名单限制，支持**配置实时热重载**与 **API 102 模块代码热重载**。
 
 ---
 
@@ -36,7 +36,7 @@
 ### 实际测试环境
 - **机型**：iQOO 13 (`PD2408` / `V2408A`)
 - **系统**：OriginOS 5 (`PD2408_A_15.0.25.10`) · Android 15
-- **宿主应用**：原子随身听 (`com.vivo.musicwidgetmix`) `5.2.0.6`（兼容 `5.2.0.3` ~ `5.2.0.6`）
+- **宿主应用**：原子随身听 (`com.vivo.musicwidgetmix`) `5.2.0.6`（兼容 `5.2.0.3` ~ `5.2.0.6`）与 OriginOS 6 `17.0.10.2`（双配置自动识别）
 - **Xposed 框架**：LSPosed `2.2.2` (`API 102` / `7954`)
 
 > [!IMPORTANT]
@@ -44,11 +44,11 @@
 
 | 项目 | 要求 / 说明 |
 | :--- | :--- |
-| **宿主应用** | 原子随身听 (`com.vivo.musicwidgetmix`) **`5.2.0.3` ~ `5.2.0.6`** |
+| **宿主应用** | 原子随身听 (`com.vivo.musicwidgetmix`) **`5.2.0.3` ~ `5.2.0.6`**（OriginOS 5）& **`17.0.10.2`**（OriginOS 6），均已实测可用 |
 | **Xposed 框架** | 支持 **`libxposed` API 101 / 102** 的现代框架（推荐 LSPosed 2.2+ / [Vector](https://github.com/JingMatrix/Vector)） |
 
 > [!NOTE]
-> 本模块直接针对 `VivoMusicWidgetMix 5.2.0.3 ~ 5.2.0.6` 的混淆符号编写，不包含体积较大的跨版本特征扫描库（无 `.so` 依赖，APK 仅 ~2.9 MB）。若系统后续大版本升级导致混淆名变更，首页状态卡片会实时显示未命中的 Hook 点名称以便排查。
+> 本模块内置 OriginOS 5 (`5.2.0.3 ~ 5.2.0.6`，19 个 Hook) 与 OriginOS 6 (`17.0.10.2`，18 个 Hook) 双版本配置并自动识别，不包含体积较大的跨版本特征扫描库（无 `.so` 依赖，APK 仅 ~3 MB）。若系统后续大版本升级导致混淆名变更，首页状态卡片会实时显示未命中的 Hook 点名称以便排查。
 
 ---
 
