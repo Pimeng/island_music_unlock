@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.media.session.MediaController
 import android.os.Build
@@ -21,6 +22,7 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import org.json.JSONArray
+import java.io.File
 import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.util.Collections
@@ -39,21 +41,27 @@ class HookEntry : XposedModule() {
         val enhanceMediaSession: Boolean = true
     )
 
-    private enum class HostProfile {
-        V5,  // VivoMusicWidgetMix 5.2.0.3 ~ 5.2.0.6 (OriginOS 5)
-        V17  // VivoMusicWidgetMix 17.0.10.2+ (OriginOS 6 / Android 16)
-    }
-
     companion object {
-        private const val CLASS_MAIN_APP = "com.vivo.musicwidgetmix.MainApplication"
-        private const val CLASS_APP_UTILS = "com.vivo.musicwidgetmix.utils.d"
-        private const val CLASS_MUSIC_LIST_UTILS = "com.vivo.musicwidgetmix.utils.MusicListUtils"
-        private const val CLASS_WHITELIST_MGR_V5 = "t3.v"
-        private const val CLASS_WHITELIST_MGR_V17 = "x7.v0"
-
         private const val STATE_RELOAD_COUNT = "reload_count"
         private const val STATE_LAST_RELOAD_TIME = "last_reload_time"
         private const val STATE_EVER_INJECTED = "ever_injected_pkgs"
+        private const val STATE_HOST_APK_PATHS = "host_apk_paths"
+        private const val STATE_HOST_CACHE_DIR = "host_cache_dir"
+
+        private const val ID_WL_ISLAND = "WhitelistManager.getIslandList"
+        private const val ID_WL_GENERAL = "WhitelistManager.getGeneralList"
+        private const val ID_WL_COOPERATE = "WhitelistManager.getCooperateList"
+        private const val ID_APP_IS_IN_WHITELIST = "AppUtils.isInWhiteList"
+        private const val ID_APP_IS_IN_RESIDENT = "AppUtils.isInWhiteListResident"
+        private const val ID_APP_IS_COOP = "AppUtils.isCooperationMusic"
+        private const val ID_APP_IS_LOCK_WL = "AppUtils.isInLockWhiteList"
+        private const val ID_APP_LOCK_COOP_LIST = "AppUtils.getLockCoopPkgList"
+        private const val ID_APP_CHECK_VERSION = "AppUtils.checkAppVersion"
+        private const val ID_APP_IS_ACTIVE = "AppUtils.isPackageActive"
+        private const val ID_MLU_REMOVE_BLACKLIST = "MusicListUtils.getRemoveBlackList"
+        private const val ID_MLU_UNIFIED_WHITELIST = "MusicListUtils.getUnifiedWhiteList"
+        private const val ID_MAIN_INIT_WHITELIST = "MainApplication.initWhiteList"
+        private const val ID_MAIN_ON_CREATE = "MainApplication.onCreate"
 
         private val NEVER_ALLOW_IN_GLOBAL = setOf(
             "android",
@@ -64,7 +72,13 @@ class HookEntry : XposedModule() {
     }
 
     @Volatile
-    private var hostProfile: HostProfile = HostProfile.V5
+    private var resolvedSymbols: ResolvedHostSymbols? = null
+
+    @Volatile
+    private var hostApkPaths: List<String> = emptyList()
+
+    @Volatile
+    private var hostCacheDir: File? = null
 
     @Volatile
     private var config: ConfigSnapshot = ConfigSnapshot()
@@ -136,6 +150,7 @@ class HookEntry : XposedModule() {
         if (param.packageName != HookConstants.HOST_PKG) return
 
         val cl = param.classLoader
+        captureHostAppInfo(param.applicationInfo)
         resolveHostClasses(cl)
         attachRemotePrefs()
 
@@ -145,7 +160,11 @@ class HookEntry : XposedModule() {
 
         installMissingHooks(emptySet())
 
-        logInfo("Hooks installed: ${hooksInstalled.get()}/${hooksTotal.get()} failed=${failedHooks.size}")
+        val sym = resolvedSymbols
+        logInfo(
+            "Hooks installed: ${hooksInstalled.get()}/${hooksTotal.get()} failed=${failedHooks.size} " +
+                "(symbols=${sym?.source ?: "none"} in ${sym?.resolveMs ?: -1}ms)"
+        )
     }
 
     override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
@@ -170,6 +189,10 @@ class HookEntry : XposedModule() {
             synchronized(injectedLock) {
                 putStringArrayList(STATE_EVER_INJECTED, ArrayList(everInjectedPkgs))
             }
+            if (hostApkPaths.isNotEmpty()) {
+                putStringArrayList(STATE_HOST_APK_PATHS, ArrayList(hostApkPaths))
+            }
+            hostCacheDir?.absolutePath?.let { putString(STATE_HOST_CACHE_DIR, it) }
         }
         param.setSavedInstanceState(state)
         return true
@@ -187,6 +210,16 @@ class HookEntry : XposedModule() {
                     everInjectedPkgs.addAll(prevInjected)
                 }
             }
+            saved.getStringArrayList(STATE_HOST_APK_PATHS)?.takeIf { it.isNotEmpty() }?.let {
+                hostApkPaths = it
+            }
+            saved.getString(STATE_HOST_CACHE_DIR)?.takeIf { it.isNotBlank() }?.let {
+                hostCacheDir = File(it)
+            }
+        }
+
+        if (hostApkPaths.isEmpty()) {
+            resolveHostApp()?.applicationInfo?.let { captureHostAppInfo(it) }
         }
 
         val hostCl = param.oldHookHandles
@@ -238,21 +271,45 @@ class HookEntry : XposedModule() {
         logInfo("Code hot reload finished: ${hooksInstalled.get()}/${hooksTotal.get()}")
     }
 
+    private fun captureHostAppInfo(appInfo: ApplicationInfo?) {
+        if (appInfo == null) return
+        val paths = LinkedHashSet<String>()
+        appInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
+        appInfo.splitSourceDirs?.forEach { if (!it.isNullOrBlank()) paths.add(it) }
+        if (paths.isNotEmpty()) {
+            hostApkPaths = paths.toList()
+        }
+        val baseDir = appInfo.dataDir?.takeIf { it.isNotBlank() }
+            ?: appInfo.deviceProtectedDataDir?.takeIf { it.isNotBlank() }
+        if (baseDir != null) {
+            hostCacheDir = File(baseDir, "cache")
+        }
+    }
+
     private fun resolveHostClasses(cl: ClassLoader) {
-        val v17Mgr = runCatching { Class.forName(CLASS_WHITELIST_MGR_V17, false, cl) }.getOrNull()
-        val v5Mgr = runCatching { Class.forName(CLASS_WHITELIST_MGR_V5, false, cl) }.getOrNull()
-        hostProfile = if (v17Mgr != null) HostProfile.V17 else HostProfile.V5
-        whitelistMgrClass = v17Mgr ?: v5Mgr
-        appUtilsClass = runCatching { Class.forName(CLASS_APP_UTILS, false, cl) }.getOrNull()
-        mainAppClass = runCatching { Class.forName(CLASS_MAIN_APP, false, cl) }.getOrNull()
-        musicListUtilsClass = runCatching { Class.forName(CLASS_MUSIC_LIST_UTILS, false, cl) }.getOrNull()
-        val blackListMethodName = if (hostProfile == HostProfile.V17) "b0" else "O"
+        val sym = HostSymbolResolver.resolveForHost(
+            apkPaths = hostApkPaths,
+            cacheDir = hostCacheDir,
+            versionCode = 0L,
+            versionName = "",
+            classLoader = cl,
+            logInfo = { msg -> logInfo(msg) },
+            logWarn = { msg, tr -> logWarn(msg, tr) }
+        )
+        resolvedSymbols = sym
+        whitelistMgrClass = runCatching { Class.forName(sym.whitelistMgrClass, false, cl) }.getOrNull()
+        appUtilsClass = runCatching { Class.forName(sym.appUtilsClass, false, cl) }.getOrNull()
+        mainAppClass = runCatching { Class.forName(sym.mainAppClass, false, cl) }.getOrNull()
+        musicListUtilsClass = runCatching { Class.forName(sym.musicListUtilsClass, false, cl) }.getOrNull()
         appUtilsIsBlackListMethod = runCatching {
-            appUtilsClass?.getDeclaredMethod(blackListMethodName, Context::class.java, String::class.java)?.apply {
+            appUtilsClass?.getDeclaredMethod(
+                sym.appUtilsIsInBlackList,
+                Context::class.java,
+                String::class.java
+            )?.apply {
                 isAccessible = true
             }
         }.getOrNull()
-        logInfo("Resolved host profile=$hostProfile whitelistMgr=${whitelistMgrClass?.name}")
         mediaBridge.resolveClasses(cl)
     }
 
@@ -267,61 +324,38 @@ class HookEntry : XposedModule() {
             installMethodHook(id, clazz, methodName, *paramTypes) { createHookerForId(id) }
         }
 
-        if (hostProfile == HostProfile.V17) {
-            // OriginOS 6 / VivoMusicWidgetMix 17.0.10.2+
-            // 1. x7.v0 (WhitelistManager): d (island), e (general), b (cooperate)
-            for (methodName in arrayOf("d", "e", "b")) {
-                installIfNeeded("x7.v0.$methodName", whitelistMgrClass, methodName)
+        val sym = resolvedSymbols
+        if (sym != null) {
+            // 1. WhitelistManager: island, general, cooperate list getters
+            installIfNeeded(ID_WL_ISLAND, whitelistMgrClass, sym.whitelistMgrIslandMethod)
+            installIfNeeded(ID_WL_GENERAL, whitelistMgrClass, sym.whitelistMgrGeneralMethod)
+            installIfNeeded(ID_WL_COOPERATE, whitelistMgrClass, sym.whitelistMgrCooperateMethod)
+
+            // 2. AppUtils: whitelist / resident / cooperate / [lock] / checkVersion / isPackageActive
+            installIfNeeded(ID_APP_IS_IN_WHITELIST, appUtilsClass, sym.appUtilsIsInWhiteList, Context::class.java, String::class.java)
+            installIfNeeded(ID_APP_IS_IN_RESIDENT, appUtilsClass, sym.appUtilsIsInWhiteListResident, Context::class.java, String::class.java)
+            installIfNeeded(ID_APP_IS_COOP, appUtilsClass, sym.appUtilsIsCooperationMusic, Context::class.java, String::class.java)
+            sym.appUtilsIsInLockWhiteList?.let { lockMethod ->
+                installIfNeeded(ID_APP_IS_LOCK_WL, appUtilsClass, lockMethod, Context::class.java, String::class.java)
+            }
+            installIfNeeded(ID_APP_CHECK_VERSION, appUtilsClass, sym.appUtilsCheckAppVersion, Context::class.java, String::class.java)
+            installIfNeeded(ID_APP_IS_ACTIVE, appUtilsClass, sym.appUtilsIsPackageActive, Context::class.java, String::class.java)
+            sym.appUtilsLockCoopPkgList?.let { lockListMethod ->
+                installIfNeeded(ID_APP_LOCK_COOP_LIST, appUtilsClass, lockListMethod, Context::class.java)
             }
 
-            // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): d0 (isInWhiteList), e0 (resident), Z (cooperate), e (checkAppVersion), j0 (isPackageActive)
-            for (methodName in arrayOf("d0", "e0", "Z", "e", "j0")) {
-                installIfNeeded(
-                    "AppUtils.$methodName",
-                    appUtilsClass,
-                    methodName,
-                    Context::class.java,
-                    String::class.java
-                )
+            // 3. MusicListUtils: cloud/local blacklist & [optional unified whitelist]
+            installIfNeeded(ID_MLU_REMOVE_BLACKLIST, musicListUtilsClass, sym.musicListUtilsRemoveBlackList)
+            sym.musicListUtilsUnifiedWhiteList?.let { unifiedWlMethod ->
+                installIfNeeded(ID_MLU_UNIFIED_WHITELIST, musicListUtilsClass, unifiedWlMethod)
             }
 
-            // 3. MusicListUtils: i() (cloud+local blacklist), s() (cloud+local whitelist)
-            installIfNeeded("MusicListUtils.i", musicListUtilsClass, "i")
-            installIfNeeded("MusicListUtils.s", musicListUtilsClass, "s")
-
-            // 4. MainApplication: z0() (initWhiteList) & onCreate()
-            installIfNeeded("MainApplication.z0", mainAppClass, "z0")
-            installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
-        } else {
-            // OriginOS 5 / VivoMusicWidgetMix 5.2.0.3 ~ 5.2.0.6
-            // 1. t3.v (WhitelistManager): c (island), d (general), b (cooperate)
-            for (methodName in arrayOf("c", "d", "b")) {
-                installIfNeeded("t3.v.$methodName", whitelistMgrClass, methodName)
-            }
-
-            // 2. AppUtils (com.vivo.musicwidgetmix.utils.d): P, Q, M, S, d, T
-            for (methodName in arrayOf("P", "Q", "M", "S", "d", "T")) {
-                installIfNeeded(
-                    "AppUtils.$methodName",
-                    appUtilsClass,
-                    methodName,
-                    Context::class.java,
-                    String::class.java
-                )
-            }
-
-            // 3. AppUtils.A(Context) (lock-screen whitelist getter)
-            installIfNeeded("AppUtils.A", appUtilsClass, "A", Context::class.java)
-
-            // 4. MusicListUtils.g() (NanoMusicPlayer_remove_app_lists_2.0.xml blacklist)
-            installIfNeeded("MusicListUtils.g", musicListUtilsClass, "g")
-
-            // 5. MainApplication.q0() (initWhiteList) & onCreate()
-            installIfNeeded("MainApplication.q0", mainAppClass, "q0")
-            installIfNeeded("MainApplication.onCreate", mainAppClass, "onCreate")
+            // 4. MainApplication: initWhiteList & onCreate
+            installIfNeeded(ID_MAIN_INIT_WHITELIST, mainAppClass, sym.mainAppInitWhiteList)
+            installIfNeeded(ID_MAIN_ON_CREATE, mainAppClass, "onCreate")
         }
 
-        // 6. Obfuscation-proof MediaSession feature bridge (MusicWidgetMixService + AIDL Stub + Android SDK)
+        // 5. Obfuscation-proof MediaSession feature bridge (MusicWidgetMixService + AIDL Stub + Android SDK)
         val svcCls = mediaBridge.serviceClass
         installIfNeeded("MusicWidgetMixService.onCreate", svcCls, "onCreate")
         installIfNeeded("MusicWidgetMixService.onDestroy", svcCls, "onDestroy")
@@ -353,7 +387,7 @@ class HookEntry : XposedModule() {
     private fun resolveHostApp(): Application? {
         appRef?.get()?.let { return it }
         val fromMainApp = runCatching {
-            val getterName = if (hostProfile == HostProfile.V17) "g0" else "W"
+            val getterName = resolvedSymbols?.mainAppGetInstance ?: return@runCatching null
             val m = mainAppClass?.getDeclaredMethod(getterName)?.apply { isAccessible = true }
             m?.invoke(null) as? Application
         }.getOrNull()
@@ -415,7 +449,7 @@ class HookEntry : XposedModule() {
     }
 
     private fun createHookerForId(id: String): XposedInterface.Hooker? = when (id) {
-        "t3.v.c", "t3.v.d", "x7.v0.d", "x7.v0.e", "MusicListUtils.s" -> XposedInterface.Hooker { chain ->
+        ID_WL_ISLAND, ID_WL_GENERAL, ID_MLU_UNIFIED_WHITELIST -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMutableList(result)
             val cfg = config
@@ -427,14 +461,17 @@ class HookEntry : XposedModule() {
             }
         }
 
-        "t3.v.b", "x7.v0.b", "AppUtils.A" -> XposedInterface.Hooker { chain ->
+        ID_WL_COOPERATE, ID_APP_LOCK_COOP_LIST -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMutableList(result)
             result
         }
 
-        "AppUtils.P", "AppUtils.Q", "AppUtils.M", "AppUtils.S", "AppUtils.d",
-        "AppUtils.d0", "AppUtils.e0", "AppUtils.Z", "AppUtils.e" -> XposedInterface.Hooker { chain ->
+        ID_APP_IS_IN_WHITELIST,
+        ID_APP_IS_IN_RESIDENT,
+        ID_APP_IS_COOP,
+        ID_APP_IS_LOCK_WL,
+        ID_APP_CHECK_VERSION -> XposedInterface.Hooker { chain ->
             val ctx = chain.getArg(0) as? Context
             val pkg = chain.getArg(1) as? String
             if (isPackageAllowed(ctx, pkg)) {
@@ -444,7 +481,7 @@ class HookEntry : XposedModule() {
             }
         }
 
-        "MusicListUtils.g", "MusicListUtils.i" -> XposedInterface.Hooker { chain ->
+        ID_MLU_REMOVE_BLACKLIST -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             val cfg = config
             if (cfg.enabled && cfg.bypassRemoveBlacklist && result is List<*>) {
@@ -464,7 +501,7 @@ class HookEntry : XposedModule() {
             }
         }
 
-        "MainApplication.q0", "MainApplication.z0" -> XposedInterface.Hooker { chain ->
+        ID_MAIN_INIT_WHITELIST -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             syncMainAppStaticLists()
             val app = (chain.thisObject as? Application) ?: resolveHostApp()
@@ -474,7 +511,7 @@ class HookEntry : XposedModule() {
             result
         }
 
-        "MainApplication.onCreate" -> XposedInterface.Hooker { chain ->
+        ID_MAIN_ON_CREATE -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             val app = chain.thisObject as? Application
             if (app != null) {
@@ -486,7 +523,7 @@ class HookEntry : XposedModule() {
             result
         }
 
-        "AppUtils.T", "AppUtils.j0" -> XposedInterface.Hooker { chain ->
+        ID_APP_IS_ACTIVE -> XposedInterface.Hooker { chain ->
             val result = chain.proceed()
             if (result == java.lang.Boolean.TRUE) {
                 result
@@ -689,28 +726,34 @@ class HookEntry : XposedModule() {
     }
 
     private fun applyLiveSyncToHost(app: Application) {
-        // 1. Sync WhitelistManager singleton lists (V5: t3.v.{b,c,d}; V17: x7.v0.{b,d,e})
-        try {
-            val cls = whitelistMgrClass
-            if (cls != null) {
-                val getterName = if (hostProfile == HostProfile.V17) "c" else "a"
-                val listMethods = if (hostProfile == HostProfile.V17) arrayOf("b", "d", "e") else arrayOf("b", "c", "d")
-                val getInstance = cls.getDeclaredMethod(getterName).apply { isAccessible = true }
-                val instance = getInstance.invoke(null)
-                if (instance != null) {
-                    for (m in listMethods) {
-                        val list = runCatching {
-                            cls.getDeclaredMethod(m).apply { isAccessible = true }.invoke(instance)
-                        }.getOrNull()
-                        syncMutableList(list)
+        val sym = resolvedSymbols
+        // 1. Sync WhitelistManager singleton lists
+        if (sym != null) {
+            try {
+                val cls = whitelistMgrClass
+                if (cls != null) {
+                    val getInstance = cls.getDeclaredMethod(sym.whitelistMgrGetInstance).apply { isAccessible = true }
+                    val instance = getInstance.invoke(null)
+                    if (instance != null) {
+                        val listMethods = arrayOf(
+                            sym.whitelistMgrCooperateMethod,
+                            sym.whitelistMgrIslandMethod,
+                            sym.whitelistMgrGeneralMethod
+                        )
+                        for (m in listMethods) {
+                            val list = runCatching {
+                                cls.getDeclaredMethod(m).apply { isAccessible = true }.invoke(instance)
+                            }.getOrNull()
+                            syncMutableList(list)
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                logWarn("sync WhitelistManager failed", t)
             }
-        } catch (t: Throwable) {
-            logWarn("sync WhitelistManager failed", t)
         }
 
-        // 2. Sync MainApplication static lists (V5: g0/h0/j0; V17: F0/G0/I0)
+        // 2. Sync MainApplication static lists
         syncMainAppStaticLists()
 
         // 3. Sync Settings.System & Settings.Secure if enabled
@@ -721,7 +764,12 @@ class HookEntry : XposedModule() {
 
     private fun syncMainAppStaticLists() {
         val cls = mainAppClass ?: return
-        val fieldNames = if (hostProfile == HostProfile.V17) arrayOf("F0", "G0", "I0") else arrayOf("g0", "h0", "j0")
+        val sym = resolvedSymbols ?: return
+        val fieldNames = arrayOf(
+            sym.mainAppWhiteListField,
+            sym.mainAppCooperateWhiteListField,
+            sym.mainAppLockWhiteListField
+        )
         for (fieldName in fieldNames) {
             try {
                 val field = cls.getDeclaredField(fieldName).apply { isAccessible = true }
