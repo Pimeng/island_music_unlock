@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.media.session.MediaController
 import android.os.Build
@@ -47,6 +48,8 @@ class HookEntry : XposedModule() {
         private const val STATE_EVER_INJECTED = "ever_injected_pkgs"
         private const val STATE_HOST_APK_PATHS = "host_apk_paths"
         private const val STATE_HOST_CACHE_DIR = "host_cache_dir"
+        private const val STATE_HOST_VERSION_CODE = "host_version_code"
+        private const val STATE_HOST_VERSION_NAME = "host_version_name"
 
         private const val ID_WL_ISLAND = "WhitelistManager.getIslandList"
         private const val ID_WL_GENERAL = "WhitelistManager.getGeneralList"
@@ -75,10 +78,7 @@ class HookEntry : XposedModule() {
     private var resolvedSymbols: ResolvedHostSymbols? = null
 
     @Volatile
-    private var hostApkPaths: List<String> = emptyList()
-
-    @Volatile
-    private var hostCacheDir: File? = null
+    private var host = HostSnapshot()
 
     @Volatile
     private var config: ConfigSnapshot = ConfigSnapshot()
@@ -150,7 +150,7 @@ class HookEntry : XposedModule() {
         if (param.packageName != HookConstants.HOST_PKG) return
 
         val cl = param.classLoader
-        captureHostAppInfo(param.applicationInfo)
+        captureHostAppInfo(param.applicationInfo, resolveHostApp())
         resolveHostClasses(cl)
         attachRemotePrefs()
 
@@ -158,7 +158,7 @@ class HookEntry : XposedModule() {
         hooksTotal.set(0)
         failedHooks.clear()
 
-        installMissingHooks(emptySet())
+        installHooks()
 
         val sym = resolvedSymbols
         logInfo(
@@ -183,16 +183,20 @@ class HookEntry : XposedModule() {
         } catch (_: Throwable) {
         }
 
+        mediaBridge.retire()
+        val snapshot = host
         val state = Bundle().apply {
             putInt(STATE_RELOAD_COUNT, reloadCount.get())
             putLong(STATE_LAST_RELOAD_TIME, lastReloadTime.get())
             synchronized(injectedLock) {
                 putStringArrayList(STATE_EVER_INJECTED, ArrayList(everInjectedPkgs))
             }
-            if (hostApkPaths.isNotEmpty()) {
-                putStringArrayList(STATE_HOST_APK_PATHS, ArrayList(hostApkPaths))
+            putStringArrayList(STATE_HOST_APK_PATHS, ArrayList(snapshot.apkPaths))
+            putString(STATE_HOST_CACHE_DIR, snapshot.cacheDir?.absolutePath)
+            snapshot.version?.let {
+                putLong(STATE_HOST_VERSION_CODE, it.code)
+                putString(STATE_HOST_VERSION_NAME, it.name)
             }
-            hostCacheDir?.absolutePath?.let { putString(STATE_HOST_CACHE_DIR, it) }
         }
         param.setSavedInstanceState(state)
         return true
@@ -210,25 +214,28 @@ class HookEntry : XposedModule() {
                     everInjectedPkgs.addAll(prevInjected)
                 }
             }
-            saved.getStringArrayList(STATE_HOST_APK_PATHS)?.takeIf { it.isNotEmpty() }?.let {
-                hostApkPaths = it
-            }
-            saved.getString(STATE_HOST_CACHE_DIR)?.takeIf { it.isNotBlank() }?.let {
-                hostCacheDir = File(it)
-            }
+            // v1.4.0 has paths/cache directory only. A missing code must not become version 0.
+            host = HostSnapshot(
+                saved.getStringArrayList(STATE_HOST_APK_PATHS).orEmpty().toList(),
+                saved.getString(STATE_HOST_CACHE_DIR)?.takeIf { it.isNotBlank() }?.let(::File),
+                if (saved.containsKey(STATE_HOST_VERSION_CODE)) HostVersion(
+                    saved.getLong(STATE_HOST_VERSION_CODE), saved.getString(STATE_HOST_VERSION_NAME).orEmpty()
+                ) else null
+            )
         }
 
-        if (hostApkPaths.isEmpty()) {
-            resolveHostApp()?.applicationInfo?.let { captureHostAppInfo(it) }
-        }
-
-        val hostCl = param.oldHookHandles
-            .firstOrNull()
-            ?.executable
-            ?.declaringClass
-            ?.classLoader
+        // onPackageReady is not replayed. Prefer the running host, never the first arbitrary
+        // handle (MediaController belongs to the boot class loader).
+        val liveApp = resolveHostApp()
+        captureHostAppInfo(liveApp?.applicationInfo, liveApp)
+        val hostCl = liveApp?.classLoader ?: param.oldHookHandles.asSequence()
+            .map { it.executable.declaringClass }
+            .firstNotNullOfOrNull { if (it == MediaController::class.java) null else it.classLoader }
         if (hostCl != null) {
             resolveHostClasses(hostCl)
+        } else if (param.oldHookHandles.isEmpty()) {
+            logWarn("No host application or hook handles on reload")
+            return
         }
 
         attachRemotePrefs()
@@ -237,27 +244,12 @@ class HookEntry : XposedModule() {
         hooksTotal.set(0)
         failedHooks.clear()
 
-        val replacedIds = HashSet<String>()
-        for (handle in param.oldHookHandles) {
-            val id = handle.id
-            val hooker = id?.let { createHookerForId(it) }
-            if (hooker != null) {
-                hooksTotal.incrementAndGet()
-                try {
-                    handle.replaceHook(hooker)
-                    hooksInstalled.incrementAndGet()
-                    replacedIds.add(id)
-                } catch (t: Throwable) {
-                    failedHooks.add(id)
-                    logWarn("replaceHook($id) failed", t)
-                }
-            } else {
-                handle.unhook()
-            }
+        val old = HotReloadHooks(param.oldHookHandles, ::logWarn)
+        try {
+            installHooks(old)
+        } finally {
+            old.removeObsolete()
         }
-
-        // Install any newly introduced hooks that were not present in the previous module version
-        installMissingHooks(replacedIds)
 
         val app = resolveHostApp()
         if (app != null) {
@@ -268,30 +260,51 @@ class HookEntry : XposedModule() {
             lastReloadTime.set(System.currentTimeMillis())
             sendStatusAck(app)
         }
-        logInfo("Code hot reload finished: ${hooksInstalled.get()}/${hooksTotal.get()}")
+        logInfo(
+            "Code hot reload finished: ${hooksInstalled.get()}/${hooksTotal.get()} " +
+                "(symbols=${resolvedSymbols?.source ?: "none"} in ${resolvedSymbols?.resolveMs ?: -1}ms)"
+        )
     }
 
-    private fun captureHostAppInfo(appInfo: ApplicationInfo?) {
-        if (appInfo == null) return
-        val paths = LinkedHashSet<String>()
-        appInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
-        appInfo.splitSourceDirs?.forEach { if (!it.isNullOrBlank()) paths.add(it) }
-        if (paths.isNotEmpty()) {
-            hostApkPaths = paths.toList()
+    private fun queryHostPackage(context: Context): PackageInfo {
+        val pm = context.packageManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(HookConstants.HOST_PKG, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(HookConstants.HOST_PKG, 0)
         }
-        val baseDir = appInfo.dataDir?.takeIf { it.isNotBlank() }
-            ?: appInfo.deviceProtectedDataDir?.takeIf { it.isNotBlank() }
-        if (baseDir != null) {
-            hostCacheDir = File(baseDir, "cache")
-        }
+    }
+
+    private fun captureHostAppInfo(loaded: ApplicationInfo?, app: Application?) {
+        val pkg = runCatching {
+            // PackageReady normally precedes Application creation. A framework may restrict
+            // ActivityThread access. In that case scan without persisting an unknown version.
+            val context = app ?: run {
+                val type = Class.forName("android.app.ActivityThread")
+                val thread = type.getDeclaredMethod("currentActivityThread").invoke(null)
+                type.getDeclaredMethod("getSystemContext").invoke(thread) as Context
+            }
+            queryHostPackage(context)
+        }.onFailure { logWarn("Host package metadata unavailable", it) }.getOrNull()
+
+        val installed = pkg?.applicationInfo
+        val info = loaded ?: installed
+        val dataDir = info?.dataDir?.takeIf { it.isNotBlank() }
+            ?: info?.deviceProtectedDataDir?.takeIf { it.isNotBlank() }
+        val version = pkg?.let { HostVersion(it.longVersionCode, it.versionName.orEmpty()) }
+        // Never associate the installed version with an older APK still loaded in this process.
+        val mismatch = loaded != null && installed != null &&
+            (loaded.sourceDir != installed.sourceDir || loaded.uid != installed.uid)
+        val snapshot = host.refresh(
+            info?.sourceDir, info?.splitSourceDirs, dataDir?.let { File(it, "cache") }, version
+        )
+        host = if (mismatch) snapshot.copy(version = null) else snapshot
     }
 
     private fun resolveHostClasses(cl: ClassLoader) {
         val sym = HostSymbolResolver.resolveForHost(
-            apkPaths = hostApkPaths,
-            cacheDir = hostCacheDir,
-            versionCode = 0L,
-            versionName = "",
+            host = host,
             classLoader = cl,
             logInfo = { msg -> logInfo(msg) },
             logWarn = { msg, tr -> logWarn(msg, tr) }
@@ -313,15 +326,32 @@ class HookEntry : XposedModule() {
         mediaBridge.resolveClasses(cl)
     }
 
-    private fun installMissingHooks(alreadyInstalledIds: Set<String>) {
+    private fun installHooks(old: HotReloadHooks? = null) {
+        fun install(id: String, findMethod: () -> Method?) {
+            hooksTotal.incrementAndGet()
+            try {
+                val method = findMethod() ?: throw NoSuchMethodException("Method missing for $id")
+                val hooker = createHookerForId(id) ?: error("No hooker for $id")
+                fun register() {
+                    val builder = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    if (apiVersion >= XposedInterface.API_102) builder.setId(id)
+                    builder.intercept(hooker)
+                }
+                if (old == null) register() else old.install(id, method, hooker, ::register)
+                hooksInstalled.incrementAndGet()
+            } catch (t: Throwable) {
+                failedHooks.add(id)
+                logWarn("Hook $id failed", t)
+            }
+        }
+
         fun installIfNeeded(
             id: String,
             clazz: Class<*>?,
             methodName: String,
             vararg paramTypes: Class<*>
         ) {
-            if (alreadyInstalledIds.contains(id)) return
-            installMethodHook(id, clazz, methodName, *paramTypes) { createHookerForId(id) }
+            install(id) { clazz?.getDeclaredMethod(methodName, *paramTypes) }
         }
 
         val sym = resolvedSymbols
@@ -359,16 +389,8 @@ class HookEntry : XposedModule() {
         val svcCls = mediaBridge.serviceClass
         installIfNeeded("MusicWidgetMixService.onCreate", svcCls, "onCreate")
         installIfNeeded("MusicWidgetMixService.onDestroy", svcCls, "onDestroy")
-        if (!alreadyInstalledIds.contains("MusicWidgetMixService.Stub.execute")) {
-            installResolvedMethodHook("MusicWidgetMixService.Stub.execute", mediaBridge.stubExecuteMethod) {
-                createHookerForId("MusicWidgetMixService.Stub.execute")
-            }
-        }
-        if (!alreadyInstalledIds.contains("MusicWidgetMixService.refreshWidgetState")) {
-            installResolvedMethodHook("MusicWidgetMixService.refreshWidgetState", mediaBridge.refreshWidgetStateMethod) {
-                createHookerForId("MusicWidgetMixService.refreshWidgetState")
-            }
-        }
+        install("MusicWidgetMixService.Stub.execute") { mediaBridge.stubExecuteMethod }
+        install("MusicWidgetMixService.refreshWidgetState") { mediaBridge.refreshWidgetStateMethod }
         installIfNeeded(
             "MediaController.registerCallback",
             MediaController::class.java,
@@ -397,55 +419,9 @@ class HookEntry : XposedModule() {
         }
         return runCatching {
             val at = Class.forName("android.app.ActivityThread")
-            at.getDeclaredMethod("currentApplication").invoke(null) as? Application
+            val app = at.getDeclaredMethod("currentApplication").invoke(null) as? Application
+            app?.takeIf { it.packageName == HookConstants.HOST_PKG }
         }.getOrNull()?.also { appRef = WeakReference(it) }
-    }
-
-    private fun installResolvedMethodHook(
-        id: String,
-        method: Method?,
-        hookerFactory: () -> XposedInterface.Hooker?
-    ) {
-        hooksTotal.incrementAndGet()
-        try {
-            val targetMethod = method ?: throw NoSuchMethodException("Method missing for $id")
-            val hooker = hookerFactory() ?: throw IllegalStateException("No hooker for $id")
-            val builder = hook(targetMethod)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            if (apiVersion >= XposedInterface.API_102) {
-                builder.setId(id)
-            }
-            builder.intercept(hooker)
-            hooksInstalled.incrementAndGet()
-        } catch (t: Throwable) {
-            failedHooks.add(id)
-            logWarn("Hook $id failed", t)
-        }
-    }
-
-    private fun installMethodHook(
-        id: String,
-        clazz: Class<*>?,
-        methodName: String,
-        vararg paramTypes: Class<*>,
-        hookerFactory: () -> XposedInterface.Hooker?
-    ) {
-        hooksTotal.incrementAndGet()
-        try {
-            val targetClass = clazz ?: throw ClassNotFoundException("Class missing for $id")
-            val method = targetClass.getDeclaredMethod(methodName, *paramTypes)
-            val hooker = hookerFactory() ?: throw IllegalStateException("No hooker for $id")
-            val builder = hook(method)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-            if (apiVersion >= XposedInterface.API_102) {
-                builder.setId(id)
-            }
-            builder.intercept(hooker)
-            hooksInstalled.incrementAndGet()
-        } catch (t: Throwable) {
-            failedHooks.add(id)
-            logWarn("Hook $id failed", t)
-        }
     }
 
     private fun createHookerForId(id: String): XposedInterface.Hooker? = when (id) {
@@ -963,20 +939,16 @@ class HookEntry : XposedModule() {
 
     private fun sendStatusAck(app: Application) {
         try {
-            val pkgInfo = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    app.packageManager.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    app.packageManager.getPackageInfo(app.packageName, 0)
-                }
+            val version = host.version ?: runCatching {
+                val pkg = queryHostPackage(app)
+                HostVersion(pkg.longVersionCode, pkg.versionName.orEmpty())
             }.getOrNull()
 
             val cfg = config
             val ack = Intent(HookConstants.ACTION_STATUS_ACK).apply {
                 setPackage(HookConstants.MODULE_PKG)
-                putExtra(HookConstants.EXTRA_HOST_VERSION_NAME, pkgInfo?.versionName ?: "unknown")
-                putExtra(HookConstants.EXTRA_HOST_VERSION_CODE, pkgInfo?.longVersionCode ?: 0L)
+                putExtra(HookConstants.EXTRA_HOST_VERSION_NAME, version?.name ?: "unknown")
+                putExtra(HookConstants.EXTRA_HOST_VERSION_CODE, version?.code ?: 0L)
                 putExtra(HookConstants.EXTRA_HOST_PID, Process.myPid())
                 putExtra(HookConstants.EXTRA_HOOKS_INSTALLED, hooksInstalled.get())
                 putExtra(HookConstants.EXTRA_HOOKS_TOTAL, hooksTotal.get())

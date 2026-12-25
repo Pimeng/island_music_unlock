@@ -48,7 +48,9 @@
 | **Xposed 框架** | 支持 **`libxposed` API 101 / 102** 的现代框架（推荐 LSPosed 2.2+ / [Vector](https://github.com/JingMatrix/Vector)） |
 
 > [!NOTE]
-> 本模块内置**纯 Kotlin 轻量 DEX 符号自发现 + 按版本持久化缓存引擎**（无任何 `.so` 依赖，APK 仅 ~3 MB）：首次遇到新版本原子随身听时在 ~100ms 内直接从宿主 DEX 语义特征自动推导全部 Hook 点并落盘缓存，后续启动毫秒级命中缓存零开销，理论通杀绝大多数 OriginOS 5 (`5.2.x`) / OriginOS 6 (`17.x+`) 及后续常规迭代版本。若未来大改导致个别锚点变化，首页状态卡片仍会实时列出未命中的语义 Hook 名称以便排查。
+> 模块用纯 Kotlin 从宿主 DEX 推导混淆符号，无额外 `.so` 依赖。缓存命中时只查询宿主版本、读取 APK 元数据和符号缓存，不解压 DEX。缓存 v2 按扫描顺序记录 base 和所有 split 的绝对路径、大小、修改时间，以及宿主的 `longVersionCode` 和 `versionName`。旧版 v1 缓存自动失效。若同时保留版本和所有文件元数据原地改写 APK，需清掉宿主缓存再验证。
+>
+> 版本未知、文件缺失或部分 DEX 读取失败时，仍尝试利用可用的 DEX，本次结果不落盘。找不到必要锚点时按类探测选择 V5 / V17 静态配置，下一次仍可恢复自动发现。
 
 ---
 
@@ -72,6 +74,21 @@
 ./gradlew :app:assembleRelease
 ```
 输出文件位于 `app/build/outputs/apk/release/app-release.apk`。
+
+### 符号解析与热重载回归
+
+```bash
+./gradlew :app:testDebugUnitTest
+```
+
+单元测试使用本机 Android SDK Build Tools 的 D8 将 Kotlin 测试类编译成 DEX，再组装临时 APK。无需宿主安装包、设备或额外原生库。测试还用模拟的 API 102 HookHandle 检查同目标替换、目标变化、旧 Hook 移除和失败重试。
+
+真机检查建议使用同一台设备、同一个宿主版本，记录每次模块日志中的 `symbols`、耗时、成功数和失败 ID。
+
+1. 首次升级后冷启宿主，在锚点完整时应看到 `dex`。强停再启动应看到 `cache`。若始终走 DEX，检查版本查询和缓存写入日志。
+2. 在 API 102 上保持播放，覆盖安装同签名的新模块。核对宿主 PID、版本、失败 ID 和回调次数。改变配置一次应只生效一次，切歌后检查歌词和收藏。首次从旧版升级时，旧代码已注册的回调可能仍保留到宿主重启。
+3. 在 API 101 上冷启并修改配置，确认广播和 RemotePreferences 仍可同步。代码更新需重启宿主。
+4. 使用带 split 的测试包单独增删或更新 split，重启进程后检查是否重新扫描。模块代码热重载不会替换宿主进程已经加载的类。
 
 ### 自定义 Release 签名（可选）
 默认无配置时会回退至 Debug 签名。如需使用正式签名，请在本地未跟踪的 `local.properties`（或环境变量）中配置以下任一方式：

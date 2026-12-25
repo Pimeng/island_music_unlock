@@ -2,6 +2,9 @@ package io.github.pimeng.island.musicunlock.hook
 
 import java.io.File
 import java.lang.reflect.Modifier
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 
 internal data class ResolvedHostSymbols(
     val source: String, // "cache" | "dex" | "fallback"
@@ -40,13 +43,13 @@ internal data class ResolvedHostSymbols(
  *
  * Resolves all obfuscated whitelist/blacklist classes, methods, and fields directly from
  * host APK DEX bytecode using stable semantic anchors (log strings, Settings keys, package
- * constants, and intra-class call graphs), with per-version persistent caching for 0ms
+ * constants, and intra-class call graphs), with a metadata-only cache check on
  * subsequent startups. Zero native (.so) dependencies.
  */
 internal object HostSymbolResolver {
 
-    private const val CACHE_SCHEMA_VERSION = 1
-    private const val CACHE_FILE_NAME = "island_music_unlock_symbols_v1.cache"
+    private const val CACHE_SCHEMA_VERSION = 2
+    private const val CACHE_FILE_NAME = "island_music_unlock_symbols_v${CACHE_SCHEMA_VERSION}.cache"
 
     private const val DESC_MAIN_APP = "Lcom/vivo/musicwidgetmix/MainApplication;"
     private const val DESC_MUSIC_LIST_UTILS = "Lcom/vivo/musicwidgetmix/utils/MusicListUtils;"
@@ -63,53 +66,55 @@ internal object HostSymbolResolver {
     private const val PKG_SPOTIFY = "com.spotify.music"
     private const val PKG_NEWSREADER = "com.vivo.newsreader"
 
-    data class CacheFingerprint(
-        val apkPath: String,
-        val apkSize: Long,
-        val apkLastModified: Long,
-        val versionCode: Long,
-        val versionName: String
-    ) {
-        fun signature(): String =
-            "$CACHE_SCHEMA_VERSION|$apkPath|$apkSize|$apkLastModified|$versionCode|$versionName"
+    // Use a length prefix for arbitrary version/path delimiters and keep the signature on one line.
+    // Do not sort: two APKs can contain competing candidates for the same semantic anchor.
+    internal fun fingerprint(host: HostSnapshot): String? {
+        val version = host.version ?: return null
+        if (host.apkPaths.isEmpty()) return null
+        return runCatching {
+            buildString {
+                fun part(value: String) {
+                    require('\n' !in value && '\r' !in value)
+                    append('|').append(value.length).append(':').append(value)
+                }
+                append(CACHE_SCHEMA_VERSION).append('|').append(version.code)
+                part(version.name)
+                for (path in host.apkPaths) {
+                    val file = File(path)
+                    val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+                    if (!attrs.isRegularFile || attrs.size() <= 0) return null
+                    part(file.absolutePath)
+                    append('|').append(attrs.size()).append('|').append(attrs.lastModifiedTime().toMillis())
+                }
+            }
+        }.getOrNull()
     }
 
-    /**
-     * Resolves host symbols using cache first, then live DEX bytecode analysis, and finally
-     * static fallback only if the host APK DEX cannot be read (e.g. stripped ODEX-only ROM).
-     */
+    /** Cache -> DEX -> static profile. A partial scan may serve this process only. */
     fun resolveForHost(
-        apkPaths: List<String>,
-        cacheDir: File?,
-        versionCode: Long,
-        versionName: String,
+        host: HostSnapshot,
         classLoader: ClassLoader,
         logInfo: (String) -> Unit,
         logWarn: (String, Throwable?) -> Unit
     ): ResolvedHostSymbols {
         val startNs = System.nanoTime()
-        val primaryApk = apkPaths.firstOrNull()?.let { File(it) }
-        val fingerprint = if (primaryApk != null && primaryApk.isFile) {
-            CacheFingerprint(
-                apkPath = primaryApk.absolutePath,
-                apkSize = primaryApk.length(),
-                apkLastModified = primaryApk.lastModified(),
-                versionCode = versionCode,
-                versionName = versionName
-            )
-        } else null
-
-        val cacheFile = cacheDir?.let { File(it, CACHE_FILE_NAME) }
-        if (fingerprint != null && cacheFile != null) {
-            val cached = readCache(cacheFile, fingerprint, startNs)
+        val apkPaths = host.apkPaths
+        val cacheFile = host.cacheDir?.let { File(it, CACHE_FILE_NAME) }
+        val signature = if (cacheFile != null) fingerprint(host) else null
+        if (signature != null && cacheFile != null) {
+            val cached = readCache(cacheFile, signature, startNs)
             if (cached != null) {
-                logInfo("HostSymbolResolver: cache hit in ${cached.resolveMs}ms (v=$versionName/$versionCode)")
+                logInfo("HostSymbolResolver: cache hit in ${cached.resolveMs}ms (v=${host.version?.name}/${host.version?.code})")
                 return cached
             }
         }
 
+        var complete = true
         val dexResolved = runCatching {
-            val readers = MiniDexReader.loadFromApks(apkPaths)
+            val readers = MiniDexReader.loadFromApks(apkPaths) { entry, error ->
+                complete = false
+                logWarn("HostSymbolResolver: skipping $entry", error)
+            }
             if (readers.isEmpty()) {
                 logWarn("HostSymbolResolver: no classes*.dex found in $apkPaths", null)
                 null
@@ -128,8 +133,9 @@ internal object HostSymbolResolver {
                     "mlu=(blk=${dexResolved.musicListUtilsRemoveBlackList},wl=${dexResolved.musicListUtilsUnifiedWhiteList}), " +
                     "app=(inst=${dexResolved.mainAppGetInstance},init=${dexResolved.mainAppInitWhiteList},fields=${dexResolved.mainAppWhiteListField}/${dexResolved.mainAppCooperateWhiteListField}/${dexResolved.mainAppLockWhiteListField})"
             )
-            if (fingerprint != null && cacheFile != null) {
-                runCatching { writeCache(cacheFile, fingerprint, dexResolved) }
+            // Only on a miss: do not publish symbols if an APK changed while scanning.
+            if (complete && signature != null && cacheFile != null && signature == fingerprint(host)) {
+                runCatching { writeCache(cacheFile, signature, dexResolved) }
                     .onFailure { logWarn("HostSymbolResolver: failed to write cache", it) }
             }
             return dexResolved
@@ -386,6 +392,12 @@ internal object HostSymbolResolver {
                     }
                     if (!isStatic && ref.descriptor == DESC_NOARG_VOID && m.codeOff != 0 && ref.name != "<init>") {
                         val scan = reader.scanMethodCode(m.codeOff)
+                        reader.forEachListAdd(m.codeOff, scan) { field, pkg ->
+                            if (field.owner == desc && field.name in listInstanceFields && '.' in pkg) {
+                                packagesByField.getOrPut(field.name) { HashSet() }.add(pkg)
+                            }
+                        }
+                        // Retain the original proximity heuristic for less direct bytecode.
                         var currentField: String? = null
                         for (ev in scan.events) {
                             when (ev) {
@@ -804,24 +816,24 @@ internal object HostSymbolResolver {
 
     internal fun readCache(
         cacheFile: File,
-        fingerprint: CacheFingerprint,
+        fingerprint: String,
         startNs: Long = System.nanoTime()
     ): ResolvedHostSymbols? {
-        if (!cacheFile.isFile) return null
         return runCatching {
+            if (cacheFile.length() !in 1L..65536L) return null
             val map = HashMap<String, String>()
             cacheFile.forEachLine(Charsets.UTF_8) { line ->
                 val idx = line.indexOf('=')
-                if (idx > 0) {
-                    map[line.substring(0, idx)] = line.substring(idx + 1)
-                }
+                require(idx > 0)
+                require(map.put(line.substring(0, idx), line.substring(idx + 1)) == null)
             }
-            if (map["fingerprint"] != fingerprint.signature()) return null
+            if (map["fingerprint"] != fingerprint) return null
 
             fun req(key: String): String = map[key]?.takeIf { it.isNotEmpty() }
                 ?: error("missing cache key $key")
 
-            fun opt(key: String): String? = map[key]?.takeIf { it.isNotEmpty() }
+            // An absent key means a truncated record. Only an explicit empty value means optional.
+            fun opt(key: String): String? = map.getValue(key).takeIf { it.isNotEmpty() }
 
             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
             ResolvedHostSymbols(
@@ -856,13 +868,12 @@ internal object HostSymbolResolver {
 
     internal fun writeCache(
         cacheFile: File,
-        fingerprint: CacheFingerprint,
+        fingerprint: String,
         symbols: ResolvedHostSymbols
     ) {
+        require(symbols.source == "dex")
         cacheFile.parentFile?.mkdirs()
-        val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
         val content = buildString {
-            appendLine("fingerprint=${fingerprint.signature()}")
             appendLine("mainAppClass=${symbols.mainAppClass}")
             appendLine("mainAppGetInstance=${symbols.mainAppGetInstance}")
             appendLine("mainAppInitWhiteList=${symbols.mainAppInitWhiteList}")
@@ -886,16 +897,20 @@ internal object HostSymbolResolver {
             appendLine("musicListUtilsClass=${symbols.musicListUtilsClass}")
             appendLine("musicListUtilsRemoveBlackList=${symbols.musicListUtilsRemoveBlackList}")
             appendLine("musicListUtilsUnifiedWhiteList=${symbols.musicListUtilsUnifiedWhiteList.orEmpty()}")
+            appendLine("fingerprint=$fingerprint")
         }
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(cacheFile)) {
-            cacheFile.writeText(content, Charsets.UTF_8)
+        // The host can run multiple processes. Never truncate a shared file in place.
+        val tmp = File.createTempFile(cacheFile.name, ".tmp", cacheFile.parentFile)
+        try {
+            tmp.writeText(content, Charsets.UTF_8)
+            Files.move(tmp.toPath(), cacheFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
             tmp.delete()
         }
     }
 
     // -------------------------------------------------------------------------
-    // Last-resort static fallback (only if APK DEX is unreadable at runtime)
+    // Last-resort static fallback (unreadable DEX or missing semantic anchors)
     // -------------------------------------------------------------------------
 
     private fun fallbackByClassProbe(
