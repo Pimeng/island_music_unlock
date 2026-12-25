@@ -126,6 +126,19 @@ internal class MiniDexReader(private val data: ByteArray) {
         classDefsSize = buf.getInt(96)
         classDefsOff = buf.getInt(100)
 
+        // Reject truncated tables before allocating lookup arrays from the DEX header.
+        fun checkTable(offset: Int, count: Int, width: Int) {
+            require(offset in 0..data.size && count in 0..(data.size - offset) / width) {
+                "Invalid DEX table: offset=$offset, count=$count, width=$width"
+            }
+        }
+        checkTable(stringIdsOff, stringIdsSize, 4)
+        checkTable(typeIdsOff, typeIdsSize, 4)
+        checkTable(protoIdsOff, protoIdsSize, 12)
+        checkTable(fieldIdsOff, fieldIdsSize, 8)
+        checkTable(methodIdsOff, methodIdsSize, 8)
+        checkTable(classDefsOff, classDefsSize, 32)
+
         stringCache = arrayOfNulls(stringIdsSize)
         protoDescCache = arrayOfNulls(protoIdsSize)
         fieldRefCache = arrayOfNulls(fieldIdsSize)
@@ -243,6 +256,8 @@ internal class MiniDexReader(private val data: ByteArray) {
         val directMethodsSize = readUleb128Advance(cursor)
         val virtualMethodsSize = readUleb128Advance(cursor)
 
+        require(staticFieldsSize in 0..fieldIdsSize && instanceFieldsSize in 0..fieldIdsSize)
+        require(directMethodsSize in 0..methodIdsSize && virtualMethodsSize in 0..methodIdsSize)
         val staticFields = ArrayList<EncodedField>(staticFieldsSize)
         var fieldIdx = 0
         repeat(staticFieldsSize) {
@@ -371,6 +386,45 @@ internal class MiniDexReader(private val data: ByteArray) {
         return MethodScan(events, strings, insnsSize)
     }
 
+    /**
+     * D8 can reuse the same const-string register for several lists. Follow only contiguous
+     * iget-object / const-string / invoke instructions, discarding facts at gaps (including
+     * branches and register writes). Called only for structurally plausible list initializers.
+     */
+    fun forEachListAdd(codeOff: Int, scan: MethodScan, action: (FieldRef, String) -> Unit) {
+        val regs = arrayOfNulls<Any>(17) // iget-object uses a 4-bit destination, plus one for /range.
+        val start = codeOff + 16
+        var next = 0
+        for (event in scan.events) {
+            if (event.pc != next) regs.fill(null)
+            val offset = start + event.pc * 2
+            val unit = buf.getShort(offset).toInt() and 0xffff
+            next = event.pc + OPCODE_WIDTHS[unit and 0xff]
+            when (event) {
+                is CodeEvent.ConstString -> {
+                    val dest = unit ushr 8
+                    if (dest < regs.size) regs[dest] = event.value
+                }
+                is CodeEvent.FieldOp -> {
+                    if (event.opcode == OP_IGET_OBJECT) regs[(unit ushr 8) and 15] = event.ref
+                    else regs.fill(null)
+                }
+                is CodeEvent.MethodCall -> {
+                    if (event.ref.owner != "Ljava/util/List;" || event.ref.name != "add" ||
+                        event.ref.descriptor != "(Ljava/lang/Object;)Z") continue
+                    val args = buf.getShort(offset + 4).toInt() and 0xffff
+                    val range = event.opcode == 0x78 // invoke-interface/range (3rc) or 35c
+                    if (!range && event.opcode != 0x72) continue
+                    val receiver = if (range) args else args and 15
+                    val argument = if (range) args + 1 else (args ushr 4) and 15
+                    val field = regs.getOrNull(receiver) as? FieldRef ?: continue
+                    val value = regs.getOrNull(argument) as? String ?: continue
+                    action(field, value)
+                }
+            }
+        }
+    }
+
     private fun readUleb128(start: Int): Int {
         var result = 0
         var shift = 0
@@ -407,6 +461,7 @@ internal class MiniDexReader(private val data: ByteArray) {
     }
 
     private fun decodeMutf8(start: Int, utf16Size: Int): String {
+        require(start in 0..data.size && utf16Size in 0..(data.size - start))
         val out = CharArray(utf16Size)
         var outIdx = 0
         var pos = start
@@ -439,20 +494,29 @@ internal class MiniDexReader(private val data: ByteArray) {
         /**
          * Loads all `classes*.dex` entries from one or more APK/ZIP paths.
          */
-        fun loadFromApks(apkPaths: List<String>): List<MiniDexReader> {
+        fun loadFromApks(
+            apkPaths: List<String>,
+            onError: (String, Exception) -> Unit = { _, error -> throw error }
+        ): List<MiniDexReader> {
             val readers = ArrayList<MiniDexReader>()
             for (path in apkPaths) {
-                val file = File(path)
-                if (!file.isFile) continue
-                ZipFile(file).use { zip ->
-                    val dexEntries = zip.entries().asSequence()
-                        .filter { !it.isDirectory && it.name.startsWith("classes") && it.name.endsWith(".dex") }
-                        .sortedBy { it.name }
-                        .toList()
-                    for (entry in dexEntries) {
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                        readers.add(MiniDexReader(bytes))
+                try {
+                    ZipFile(File(path)).use { zip ->
+                        // Resource-only splits legitimately have no DEX entries.
+                        val entries = zip.entries().asSequence()
+                            .filter { !it.isDirectory && it.name.startsWith("classes") && it.name.endsWith(".dex") }
+                            .sortedWith(compareBy({ it.name.length }, { it.name }))
+                        for (entry in entries) {
+                            try {
+                                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                                readers.add(MiniDexReader(bytes))
+                            } catch (e: Exception) {
+                                onError("$path!/${entry.name}", e)
+                            }
+                        }
                     }
+                } catch (e: Exception) {
+                    onError(path, e)
                 }
             }
             return readers

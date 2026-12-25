@@ -215,6 +215,7 @@ internal class MediaSessionFeatureBridge(
         }
     }
 
+    @Volatile private var retired = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inInternalExecute = ThreadLocal<Boolean>()
     private val packageStates = ConcurrentHashMap<String, PackageState>()
@@ -465,6 +466,19 @@ internal class MediaSessionFeatureBridge(
         if (serviceRef?.get() === service) {
             serviceRef = null
         }
+        detachControllers()
+    }
+
+    /** External callbacks must not retain the old module class loader after API 102 reload. */
+    fun retire() {
+        retired = true
+        serviceRef = null
+        stubRef = null
+        mainHandler.removeCallbacksAndMessages(null)
+        detachControllers()
+    }
+
+    private fun detachControllers() {
         for (state in packageStates.values) {
             synchronized(state) {
                 val cb = state.bridgeCallback
@@ -828,6 +842,7 @@ internal class MediaSessionFeatureBridge(
         mc: MediaController
     ): Boolean {
         synchronized(state) {
+            if (retired) return false
             val prev = state.controller
             if (prev != null && prev.sessionToken == mc.sessionToken) {
                 return false
@@ -1478,8 +1493,9 @@ internal class MediaSessionFeatureBridge(
     }
 
     private fun invokeEventOnMainThread(service: Service, method: Method?, event: Any, delayMs: Long) {
-        if (method == null) return
+        if (method == null || retired) return
         val runnable = Runnable {
+            if (retired) return@Runnable
             runCatching {
                 method.invoke(service, event)
             }.onFailure {

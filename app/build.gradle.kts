@@ -128,7 +128,17 @@ android {
     }
 }
 
+// Build small synthetic DEX fixtures with the SDK already used by this project.
+val testBuildToolsVersion = android.buildToolsVersion
+val testD8 = androidComponents.sdkComponents.sdkDirectory.map {
+    it.file("build-tools/$testBuildToolsVersion/lib/d8.jar")
+}
+
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("io.github.libxposed:api:102.0.0")
+    testImplementation(files(testD8))
+
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
 
